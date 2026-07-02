@@ -1,0 +1,26 @@
+# Local collaboration / agent memory
+AGENTS.md
+.agents/
+.codex/
+
+# Temporary validation output
+MDreader.updated.exe
+__codex_run/
+darkmode-check.png
+*.tmp
+*.temp
+*.log
+
+# Build/debug artifacts
+bin/
+obj/
+.vs/
+*.pdb
+*.user
+*.suo
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
