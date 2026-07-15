@@ -578,7 +578,46 @@ namespace MDreader
 
         private static string[] SplitCells(string line)
         {
-            return line.Trim().Trim('|').Split('|');
+            string text = (line ?? string.Empty).Trim();
+            if (text.StartsWith("|", StringComparison.Ordinal)) text = text.Substring(1);
+            if (EndsWithUnescapedPipe(text)) text = text.Substring(0, text.Length - 1);
+
+            var cells = new List<string>();
+            var cell = new StringBuilder();
+            bool escaped = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '|' && !escaped)
+                {
+                    cells.Add(UnescapeTableCell(cell.ToString()));
+                    cell.Length = 0;
+                    continue;
+                }
+                if (c == '\\' && !escaped)
+                {
+                    escaped = true;
+                    cell.Append(c);
+                    continue;
+                }
+                escaped = false;
+                cell.Append(c);
+            }
+            cells.Add(UnescapeTableCell(cell.ToString()));
+            return cells.ToArray();
+        }
+
+        private static bool EndsWithUnescapedPipe(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value[value.Length - 1] != '|') return false;
+            int slashCount = 0;
+            for (int i = value.Length - 2; i >= 0 && value[i] == '\\'; i--) slashCount++;
+            return slashCount % 2 == 0;
+        }
+
+        private static string UnescapeTableCell(string value)
+        {
+            return (value ?? string.Empty).Replace("\\|", "|");
         }
 
         private static string[] ParseAlignments(string[] cells, int count)

@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <ProjectGuid>{8D6E4C2D-8E41-4B2A-9D1C-6B2E7B1F7B4E}</ProjectGuid>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>MDreader</RootNamespace>
+    <AssemblyName>MDreader</AssemblyName>
+    <TargetFrameworkVersion>v4.0</TargetFrameworkVersion>
+    <FrameworkPathOverride>$(WINDIR)\Microsoft.NET\Framework64\v4.0.30319</FrameworkPathOverride>
+    <FileAlignment>512</FileAlignment>
+    <ApplicationManifest>MDreader.manifest</ApplicationManifest>
+    <StartupObject>MDreader.Program</StartupObject>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+  </PropertyGroup>
+
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\Debug\</OutputPath>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release\</OutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="Microsoft.Web.WebView2.Core">
+      <HintPath>Microsoft.Web.WebView2.Core.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Microsoft.Web.WebView2.WinForms">
+      <HintPath>Microsoft.Web.WebView2.WinForms.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="MainForm.cs" />
+    <Compile Include="BackupHistoryForm.cs" />
+    <Compile Include="BackupDiffBuilder.cs" />
+    <Compile Include="SavedFileBackupStore.cs" />
+    <Compile Include="MarkdownStyle.cs" />
+    <Compile Include="MarkdownTableMutation.cs" />
+    <Compile Include="Markdown.cs" />
+    <Compile Include="TableEditorForm.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\preview.css">
+      <LogicalName>MDreader.Resources.preview.css</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\preview.js">
+      <LogicalName>MDreader.Resources.preview.js</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\copy-code.js">
+      <LogicalName>MDreader.Resources.copy-code.js</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="MDreader.manifest" />
+    <None Include="README.md" />
+    <None Include="TYPORA_PARITY.md" />
+    <None Include="tests\MarkdownSmokeTest.cs" />
+    <None Include="tests\MarkdownGoldenTest.cs" />
+    <None Include="tests\SavedFileBackupStoreTest.cs" />
+    <None Include="tests\BackupDiffBuilderTest.cs" />
+    <None Include="tests\MarkdownStyleApplierTest.cs" />
+    <None Include="tests\MarkdownTableMutationTest.cs" />
+    <None Include="tests\PreviewTableContractTest.js" />
+    <None Include="tests\fixtures\markdown-golden.md" />
+    <None Include="tests\fixtures\table-interaction.md" />
+    <Content Include="Microsoft.Web.WebView2.Core.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Microsoft.Web.WebView2.WinForms.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="WebView2Loader.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" Condition="Exists('$(MSBuildToolsPath)\Microsoft.CSharp.targets')" />
+</Project>

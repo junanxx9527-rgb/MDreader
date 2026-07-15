@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -42,11 +44,18 @@ namespace MDreader
         private TabPage searchPage;
         private TreeView fileTree;
         private TextBox searchBox;
+        private TextBox replaceBox;
         private Button searchButton;
         private Button searchAllButton;
+        private Button replaceButton;
+        private Button replaceAllButton;
+        private CheckBox searchCaseCheck;
+        private CheckBox searchWholeWordCheck;
+        private CheckBox searchRegexCheck;
         private ListBox searchResults;
         private TabControl documentTabs;
         private ToolStripMenuItem recentFilesMenu;
+        private ToolStripMenuItem darkModeMenuItem;
         private Panel outlinePanel;
         private Label outlineTitle;
         private Panel editorPanel;
@@ -58,6 +67,8 @@ namespace MDreader
         private Timer highlightTimer;
         private Timer autoSaveTimer;
         private Timer outlineRefreshTimer;
+        private Timer fileTreeRefreshTimer;
+        private FileSystemWatcher workspaceWatcher;
         private string previewFile;
         private string currentFile;
         private string previewEngine = "WebBrowser";
@@ -75,13 +86,23 @@ namespace MDreader
         private bool modernPreviewFailed;
         private bool switchingDocument;
         private bool updatingFileList;
+        private bool suppressFileTreeOpen;
         private bool updatingSearchResults;
         private bool preservingSearchResults;
         private bool restoringSession;
         private bool scrollToSearchHitOnRender;
         private bool legacyPreviewScrollPending;
+        private System.Threading.CancellationTokenSource workspaceSearchCancellation;
+        private System.Threading.CancellationTokenSource fileTreeRefreshCancellation;
+        private System.Threading.CancellationTokenSource autoSaveCancellation;
+        private int workspaceSearchVersion;
+        private int fileTreeRefreshVersion;
+        private int autoSaveVersion;
         private string fileWorkspaceDirectory;
+        private string watchedWorkspaceDirectory;
         private string activeSearchQuery = string.Empty;
+        private SearchOptions activeSearchOptions = new SearchOptions();
+        private SavedFileBackupStore savedFileBackups;
         private string pendingPreviewScrollCopyKey;
         private int activeSearchHitIndex = -1;
         private int pendingPreviewEditBlockId = -1;
@@ -107,6 +128,8 @@ namespace MDreader
         private readonly List<DocumentState> openDocuments = new List<DocumentState>();
         private readonly List<string> recentFiles = new List<string>();
         private readonly List<SearchHit> searchHits = new List<SearchHit>();
+        private readonly Stack<EditorUndoSnapshot> editorUndoSnapshots = new Stack<EditorUndoSnapshot>();
+        private readonly object filePersistenceLock = new object();
         private DocumentState activeDocument;
 
         private class MarkdownEditBlock
@@ -123,7 +146,17 @@ namespace MDreader
             public string Path;
             public string Text;
             public bool Dirty;
+            public string DraftId;
             public TabPage Tab;
+        }
+
+        private class AutoSaveSnapshot
+        {
+            public DocumentState Document;
+            public string DocumentPath;
+            public string TargetPath;
+            public string Text;
+            public bool IsDraft;
         }
 
         private class SearchHit
@@ -141,10 +174,43 @@ namespace MDreader
                 return file + (Line + 1).ToString(CultureInfo.InvariantCulture) + ": " + Preview;
             }
         }
+
+        private class WorkspaceFileListSnapshot
+        {
+            public string Directory;
+            public List<string> Files;
+            public bool Truncated;
+        }
+
+        private class EditorUndoSnapshot
+        {
+            public string Text;
+            public int SelectionStart;
+        }
+
+        private class WorkspaceSearchResult        {
+            public readonly List<SearchHit> Hits = new List<SearchHit>();
+            public int FileCount;
+            public bool Truncated;
+        }
+
+        private class SearchOptions
+        {
+            public bool MatchCase;
+            public bool WholeWord;
+            public bool UseRegex;
+
+            public SearchOptions Clone()
+            {
+                return new SearchOptions { MatchCase = MatchCase, WholeWord = WholeWord, UseRegex = UseRegex };
+            }
+        }
         public MainForm(string fileToOpen)
         {
             EnableModernBrowserMode();
             CreateEditorFonts();
+            savedFileBackups = new SavedFileBackupStore(GetStateDirectory());
+            LoadUserSettings();
 
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = MakeUiFont(9.5f, FontStyle.Regular);
@@ -166,11 +232,15 @@ namespace MDreader
 
             autoSaveTimer = new Timer();
             autoSaveTimer.Interval = 650;
-            autoSaveTimer.Tick += delegate { autoSaveTimer.Stop(); TryAutoSaveCurrentFile(); UpdateStatus(); };
+            autoSaveTimer.Tick += delegate { autoSaveTimer.Stop(); StartBackgroundAutoSaveCurrentFile(); UpdateStatus(); };
 
             outlineRefreshTimer = new Timer();
             outlineRefreshTimer.Interval = 360;
             outlineRefreshTimer.Tick += delegate { outlineRefreshTimer.Stop(); UpdateOutline(); };
+
+            fileTreeRefreshTimer = new Timer();
+            fileTreeRefreshTimer.Interval = 450;
+            fileTreeRefreshTimer.Tick += delegate { fileTreeRefreshTimer.Stop(); RefreshFileList(); };
 
             rootLayout = new TableLayoutPanel();
             var root = rootLayout;
@@ -178,7 +248,7 @@ namespace MDreader
             root.ColumnCount = 1;
             root.RowCount = 4;
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34f));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42f));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.BackColor = BackColor;
@@ -189,12 +259,16 @@ namespace MDreader
             root.Controls.Add(menu, 0, 0);
 
             documentTabs = new ThemedTabControl();
+            ((ThemedTabControl)documentTabs).ShowCloseButton = true;
+            ((ThemedTabControl)documentTabs).CenterTabText = false;
+            ((ThemedTabControl)documentTabs).AccentOnTop = true;
             documentTabs.Dock = DockStyle.Fill;
             documentTabs.Appearance = TabAppearance.FlatButtons;
             documentTabs.SizeMode = TabSizeMode.Fixed;
             documentTabs.DrawMode = TabDrawMode.OwnerDrawFixed;
-            documentTabs.ItemSize = new Size(180, 28);
-            documentTabs.Padding = new Point(18, 4);
+            documentTabs.TabStop = false;
+            documentTabs.ItemSize = new Size(190, 34);
+            documentTabs.Padding = new Point(10, 4);
             documentTabs.DrawItem += OnDocumentTabDrawItem;
             documentTabs.MouseDown += OnDocumentTabMouseDown;
             documentTabs.SelectedIndexChanged += OnDocumentTabSelected;
@@ -229,11 +303,16 @@ namespace MDreader
             outlineTitle.ForeColor = Color.FromArgb(74, 86, 101);
 
             navigationTabs = new ThemedTabControl();
+            ((ThemedTabControl)navigationTabs).ShowCloseButton = false;
+            ((ThemedTabControl)navigationTabs).CenterTabText = true;
+            ((ThemedTabControl)navigationTabs).AccentOnTop = false;
             navigationTabs.Dock = DockStyle.Fill;
             navigationTabs.Appearance = TabAppearance.FlatButtons;
             navigationTabs.SizeMode = TabSizeMode.Fixed;
             navigationTabs.DrawMode = TabDrawMode.OwnerDrawFixed;
+            navigationTabs.TabStop = false;
             navigationTabs.ItemSize = new Size(72, 30);
+            navigationTabs.Padding = new Point(0, 0);
             navigationTabs.Font = MakeUiFont(9.5f, FontStyle.Regular);
             navigationTabs.DrawItem += OnNavigationTabDrawItem;
 
@@ -246,7 +325,13 @@ namespace MDreader
             fileTree.HideSelection = false;
             fileTree.ShowLines = false;
             fileTree.ShowNodeToolTips = true;
-            fileTree.AfterSelect += delegate { if (!updatingFileList) OpenSelectedFileFromTree(); };
+            fileTree.AllowDrop = true;
+            fileTree.AfterSelect += delegate { if (!updatingFileList && !suppressFileTreeOpen) OpenSelectedFileFromTree(); };
+            fileTree.NodeMouseClick += OnFileTreeNodeMouseClick;
+            fileTree.ItemDrag += OnFileTreeItemDrag;
+            fileTree.DragEnter += OnFileTreeDragEnter;
+            fileTree.DragOver += OnFileTreeDragOver;
+            fileTree.DragDrop += OnFileTreeDragDrop;
             filesPage.Controls.Add(fileTree);
 
             outlinePage = new TabPage("大纲");
@@ -268,17 +353,23 @@ namespace MDreader
             var searchLayout = new TableLayoutPanel();
             searchLayout.Dock = DockStyle.Fill;
             searchLayout.ColumnCount = 3;
-            searchLayout.RowCount = 2;
+            searchLayout.RowCount = 4;
             searchLayout.Padding = new Padding(8);
             searchLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             searchLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             searchLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             searchLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             searchBox = new TextBox();
             searchBox.Dock = DockStyle.Fill;
             searchBox.Font = MakeUiFont(9.6f, FontStyle.Regular);
             searchBox.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { RunDocumentSearch(); e.SuppressKeyPress = true; } };
+            replaceBox = new TextBox();
+            replaceBox.Dock = DockStyle.Fill;
+            replaceBox.Font = MakeUiFont(9.6f, FontStyle.Regular);
+            replaceBox.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { ReplaceSelectedSearchHit(); e.SuppressKeyPress = true; } };
             searchButton = new Button();
             searchButton.Text = "查找";
             searchButton.AutoSize = true;
@@ -287,6 +378,35 @@ namespace MDreader
             searchAllButton.Text = "全局";
             searchAllButton.AutoSize = true;
             searchAllButton.Click += delegate { RunWorkspaceSearch(); };
+            replaceButton = new Button();
+            replaceButton.Text = "替换";
+            replaceButton.AutoSize = true;
+            replaceButton.Click += delegate { ReplaceSelectedSearchHit(); };
+            replaceAllButton = new Button();
+            replaceAllButton.Text = "全部替换";
+            replaceAllButton.AutoSize = true;
+            replaceAllButton.Click += delegate { ReplaceAllInCurrentDocument(); };
+            var searchOptionsPanel = new FlowLayoutPanel();
+            searchOptionsPanel.Dock = DockStyle.Fill;
+            searchOptionsPanel.AutoSize = true;
+            searchOptionsPanel.WrapContents = false;
+            searchOptionsPanel.Margin = new Padding(0, 4, 0, 4);
+            searchOptionsPanel.Padding = new Padding(0);
+            searchCaseCheck = new CheckBox();
+            searchCaseCheck.Text = "区分大小写";
+            searchCaseCheck.AutoSize = true;
+            searchCaseCheck.CheckedChanged += delegate { RefreshSearchWithCurrentOptions(); };
+            searchWholeWordCheck = new CheckBox();
+            searchWholeWordCheck.Text = "整词";
+            searchWholeWordCheck.AutoSize = true;
+            searchWholeWordCheck.CheckedChanged += delegate { RefreshSearchWithCurrentOptions(); };
+            searchRegexCheck = new CheckBox();
+            searchRegexCheck.Text = "正则";
+            searchRegexCheck.AutoSize = true;
+            searchRegexCheck.CheckedChanged += delegate { RefreshSearchWithCurrentOptions(); };
+            searchOptionsPanel.Controls.Add(searchCaseCheck);
+            searchOptionsPanel.Controls.Add(searchWholeWordCheck);
+            searchOptionsPanel.Controls.Add(searchRegexCheck);
             searchResults = new ListBox();
             searchResults.Dock = DockStyle.Fill;
             searchResults.BorderStyle = BorderStyle.None;
@@ -297,7 +417,12 @@ namespace MDreader
             searchLayout.Controls.Add(searchBox, 0, 0);
             searchLayout.Controls.Add(searchButton, 1, 0);
             searchLayout.Controls.Add(searchAllButton, 2, 0);
-            searchLayout.Controls.Add(searchResults, 0, 1);
+            searchLayout.Controls.Add(replaceBox, 0, 1);
+            searchLayout.Controls.Add(replaceButton, 1, 1);
+            searchLayout.Controls.Add(replaceAllButton, 2, 1);
+            searchLayout.Controls.Add(searchOptionsPanel, 0, 2);
+            searchLayout.SetColumnSpan(searchOptionsPanel, 3);
+            searchLayout.Controls.Add(searchResults, 0, 3);
             searchLayout.SetColumnSpan(searchResults, 3);
             searchPage.Controls.Add(searchLayout);
 
@@ -350,7 +475,7 @@ namespace MDreader
             editor.Multiline = true;
             editor.AcceptsTab = true;
             editor.ScrollBars = RichTextBoxScrollBars.Vertical;
-            editor.WordWrap = true;
+            editor.WordWrap = false;
             editor.Dock = DockStyle.Fill;
             editor.BorderStyle = BorderStyle.None;
             editor.Font = editorBodyFont;
@@ -381,14 +506,20 @@ namespace MDreader
             InitializeModernPreview();
             LoadRecentFiles();
             UpdateRecentFilesMenu();
+            ApplyTheme();
 
             if (!string.IsNullOrWhiteSpace(fileToOpen) && File.Exists(fileToOpen)) OpenFile(fileToOpen);
-            else if (!TryRestoreSession()) SetDocument(Sample(), null, false);
+            else
+            {
+                bool restoredSession = TryRestoreSession();
+                bool restoredDrafts = TryRestoreDrafts();
+                if (!restoredSession && !restoredDrafts) SetDocument(Sample(), null, false);
+            }
         }
 
         private string Sample()
         {
-            return "# MDreader\r\n\r\n[TOC]\r\n\r\n这是升级后的桌面 Markdown 编辑器。当前版本把可读性放在优先位置：更大的默认缩放、更清楚的右侧阅读区、编辑区语法层次，以及高 DPI manifest。\r\n\r\n## 已补齐\r\n\r\n- 更清晰的三栏布局\r\n- 分块式 HTML 预览\r\n- 源码区标题、列表、表格、代码块的基础高亮\r\n- 内容缩放：Ctrl + 加号 / 减号 / 0\r\n- 大纲导航\r\n- 深色模式\r\n- HTML 导出\r\n\r\n| 能力 | 状态 |\r\n| --- | --- |\r\n| 表格预览 | 已支持 |\r\n| 本地链接基准路径 | 已支持 |\r\n| TOC 与标题锚点 | 已支持 |\r\n\r\n```csharp\r\nConsole.WriteLine(\"hello markdown\");\r\n```\r\n";
+            return "# MDreader\r\n\r\n[TOC]\r\n\r\n欢迎使用 MDreader。当前界面是左侧导航器 + 右侧连续渲染编辑视图；点击右侧正文里的某一行即可就地编辑 Markdown 源码，其它内容保持渲染。\r\n\r\n## 常用能力\r\n\r\n- 在文件页管理工作区文档：新建、重命名、删除、拖拽移动和自动刷新\r\n- 在大纲页点击标题跳转\r\n- 在搜索页查找、替换、正则、整词和大小写匹配\r\n- 粘贴或拖入图片，资源会自动放进文档资源目录\r\n- 导出 HTML 或 PDF\r\n\r\n| 能力 | 状态 |\r\n| --- | --- |\r\n| 连续渲染编辑 | 已支持 |\r\n| 表格与任务列表 | 已支持 |\r\n| MathJax / Mermaid | 在线渲染 |\r\n\r\n- [x] 点击这一行试试当前行编辑\r\n- [ ] 继续补齐 Typora 式结构化所见即所得\r\n\r\n```mermaid\r\ngraph TD\r\nA[打开文档] --> B[连续渲染]\r\nB --> C[当前行编辑]\r\n```\r\n";
         }
 
         private MenuStrip BuildMenu()
@@ -409,6 +540,7 @@ namespace MDreader
             file.DropDownItems.Add(new ToolStripSeparator());
             file.DropDownItems.Add(MakeItem("保存", Keys.Control | Keys.S, delegate { Save(); }));
             file.DropDownItems.Add(MakeItem("另存为", Keys.Control | Keys.Shift | Keys.S, delegate { SaveAs(); }));
+            file.DropDownItems.Add(MakeItem("历史备份", Keys.Control | Keys.Shift | Keys.B, delegate { ShowBackupHistory(); }));
             file.DropDownItems.Add(MakeItem("导出 HTML", Keys.Control | Keys.E, delegate { ExportHtml(); }));
             file.DropDownItems.Add(MakeItem("导出 PDF", Keys.Control | Keys.Shift | Keys.E, delegate { ExportPdf(); }));
             file.DropDownItems.Add(new ToolStripSeparator());
@@ -416,13 +548,14 @@ namespace MDreader
 
             var edit = new ToolStripMenuItem("编辑");
             edit.DropDownItems.Add(MakeItem("查找", Keys.Control | Keys.F, delegate { FindText(); }));
+            edit.DropDownItems.Add(MakeItem("替换", Keys.Control | Keys.H, delegate { ReplaceText(); }));
             edit.DropDownItems.Add(new ToolStripSeparator());
-            edit.DropDownItems.Add(MakeItem("撤销", Keys.Control | Keys.Z, delegate { if (editor.CanUndo) editor.Undo(); }));
-            edit.DropDownItems.Add(MakeItem("剪切", Keys.Control | Keys.X, delegate { editor.Cut(); }));
-            edit.DropDownItems.Add(MakeItem("复制", Keys.Control | Keys.C, delegate { editor.Copy(); }));
-            edit.DropDownItems.Add(MakeItem("粘贴", Keys.Control | Keys.V, delegate { if (!TryPasteImageFromClipboard()) editor.Paste(); }));
+            edit.DropDownItems.Add(MakeItem("撤销", Keys.Control | Keys.Z, delegate { UndoText(); }));
+            edit.DropDownItems.Add(MakeItem("剪切", Keys.Control | Keys.X, delegate { CutText(); }));
+            edit.DropDownItems.Add(MakeItem("复制", Keys.Control | Keys.C, delegate { CopyText(); }));
+            edit.DropDownItems.Add(MakeItem("粘贴", Keys.Control | Keys.V, delegate { PasteText(); }));
             edit.DropDownItems.Add(MakeItem("粘贴图片", Keys.Control | Keys.Shift | Keys.I, delegate { PasteImageFromClipboardWithNotice(); }));
-            edit.DropDownItems.Add(MakeItem("全选", Keys.Control | Keys.A, delegate { editor.SelectAll(); }));
+            edit.DropDownItems.Add(MakeItem("全选", Keys.Control | Keys.A, delegate { SelectAllText(); }));
 
             var table = new ToolStripMenuItem("表格");
             table.DropDownItems.Add(MakeItem("插入表格", Keys.Control | Keys.Shift | Keys.M, delegate { InsertTableTemplate(); }));
@@ -434,7 +567,9 @@ namespace MDreader
 
             var view = new ToolStripMenuItem("视图");
             view.DropDownItems.Add(MakeItem("阅读模式", Keys.F5, delegate { TogglePreviewMode(); }));
-            view.DropDownItems.Add(MakeItem("深色模式", Keys.Control | Keys.D, delegate { ToggleTheme(); }));
+            darkModeMenuItem = MakeItem("深色模式", Keys.Control | Keys.D, delegate { ToggleTheme(); });
+            darkModeMenuItem.Checked = darkMode;
+            view.DropDownItems.Add(darkModeMenuItem);
             view.DropDownItems.Add(MakeItem("刷新预览", Keys.Control | Keys.R, delegate { RenderAllNow(); }));
             view.DropDownItems.Add(MakeItem("专注模式", Keys.Control | Keys.Shift | Keys.F, delegate { ToggleFocusMode(); }));
             view.DropDownItems.Add(MakeItem("打字机模式", Keys.Control | Keys.Shift | Keys.T, delegate { ToggleTypewriterMode(); }));
@@ -444,11 +579,40 @@ namespace MDreader
             view.DropDownItems.Add(MakeItem("缩小内容", Keys.Control | Keys.OemMinus, delegate { AdjustZoom(-10); }));
             view.DropDownItems.Add(MakeItem("重置缩放", Keys.Control | Keys.D0, delegate { SetZoom(120); }));
 
+            var styles = BuildMarkdownStyleMenu();
+
             menu.Items.Add(file);
             menu.Items.Add(edit);
             menu.Items.Add(table);
             menu.Items.Add(view);
+            menu.Items.Add(styles);
             return menu;
+        }
+
+        private ToolStripMenuItem BuildMarkdownStyleMenu()
+        {
+            var styles = new ToolStripMenuItem("样式");
+            var header = new ToolStripMenuItem("分类");
+            header.Enabled = false;
+            header.ShortcutKeyDisplayString = "Markdown 写法";
+            header.ShowShortcutKeys = true;
+            styles.DropDownItems.Add(header);
+            styles.DropDownItems.Add(new ToolStripSeparator());
+
+            IList<MarkdownStyleDefinition> definitions = MarkdownStyleCatalog.Styles;
+            for (int i = 0; i < definitions.Count; i++) styles.DropDownItems.Add(MakeMarkdownStyleItem(definitions[i]));
+            return styles;
+        }
+
+        private ToolStripMenuItem MakeMarkdownStyleItem(MarkdownStyleDefinition style)
+        {
+            var item = new ToolStripMenuItem(style.Label);
+            item.ShortcutKeyDisplayString = style.Example ?? string.Empty;
+            item.ShowShortcutKeys = true;
+            item.ToolTipText = style.Label + "：" + (style.Example ?? string.Empty);
+            string styleId = style.Id;
+            item.Click += delegate { ApplyMarkdownStyle(styleId); };
+            return item;
         }
 
         private ToolStripMenuItem MakeItem(string text, Keys shortcut, EventHandler handler)
@@ -476,6 +640,7 @@ namespace MDreader
             if (keyData == (Keys.Control | Keys.Shift | Keys.T)) { ToggleTypewriterMode(); return true; }
             if (keyData == (Keys.Control | Keys.Shift | Keys.A)) { ToggleAutoPairing(); return true; }
             if (keyData == (Keys.Control | Keys.Shift | Keys.O)) { PickWorkspaceFolder(); return true; }
+            if (keyData == (Keys.Control | Keys.Shift | Keys.B)) { ShowBackupHistory(); return true; }
             if (keyData == (Keys.Control | Keys.W)) { CloseCurrentDocument(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
         }
@@ -534,6 +699,7 @@ namespace MDreader
             doc.Path = string.IsNullOrWhiteSpace(path) ? null : Path.GetFullPath(path);
             doc.Text = NormalizeForEditor(text);
             doc.Dirty = markDirty;
+            if (markDirty && string.IsNullOrWhiteSpace(doc.Path)) EnsureDraftId(doc);
             doc.Tab = new TabPage();
             doc.Tab.Tag = doc;
             openDocuments.Add(doc);
@@ -602,7 +768,9 @@ namespace MDreader
             activeDocument.Path = currentFile;
             activeDocument.Text = editor.Text;
             activeDocument.Dirty = dirty;
+            if (activeDocument.Dirty && string.IsNullOrWhiteSpace(activeDocument.Path)) EnsureDraftId(activeDocument);
             UpdateDocumentTabTitle(activeDocument);
+            if (activeDocument.Dirty && string.IsNullOrWhiteSpace(activeDocument.Path)) SaveDraftForDocument(activeDocument);
         }
 
         private void UpdateActiveDocumentState()
@@ -611,6 +779,7 @@ namespace MDreader
             activeDocument.Path = currentFile;
             activeDocument.Text = editor.Text;
             activeDocument.Dirty = dirty;
+            if (activeDocument.Dirty && string.IsNullOrWhiteSpace(activeDocument.Path)) EnsureDraftId(activeDocument);
             UpdateDocumentTabTitle(activeDocument);
         }
 
@@ -631,16 +800,22 @@ namespace MDreader
             if (documentTabs == null || e.Index < 0 || e.Index >= documentTabs.TabPages.Count) return;
             TabPage page = documentTabs.TabPages[e.Index];
             bool selected = e.Index == documentTabs.SelectedIndex;
-            Color strip = darkMode ? Color.FromArgb(11, 15, 20) : Color.FromArgb(245, 247, 250);
-            Color back = selected ? (darkMode ? Color.FromArgb(24, 31, 41) : Color.White) : (darkMode ? Color.FromArgb(13, 18, 25) : Color.FromArgb(241, 244, 248));
-            Color fore = selected ? (darkMode ? Color.FromArgb(232, 238, 246) : Color.FromArgb(24, 32, 41)) : (darkMode ? Color.FromArgb(150, 162, 178) : Color.FromArgb(74, 86, 101));
-            Color border = darkMode ? Color.FromArgb(44, 54, 68) : Color.FromArgb(196, 207, 220);
+            Color strip = darkMode ? Color.FromArgb(8, 12, 17) : Color.FromArgb(245, 247, 250);
+            Color back = selected ? (darkMode ? Color.FromArgb(15, 22, 30) : Color.White) : (darkMode ? Color.FromArgb(10, 15, 21) : Color.FromArgb(241, 244, 248));
+            Color fore = selected ? (darkMode ? Color.FromArgb(232, 238, 246) : Color.FromArgb(24, 32, 41)) : (darkMode ? Color.FromArgb(142, 154, 170) : Color.FromArgb(74, 86, 101));
+            Color border = darkMode ? Color.FromArgb(24, 34, 46) : Color.FromArgb(196, 207, 220);
+            Color accent = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
             using (var stripBrush = new SolidBrush(strip)) e.Graphics.FillRectangle(stripBrush, e.Bounds);
-            Rectangle tabRect = new Rectangle(e.Bounds.Left + 1, e.Bounds.Top + 2, e.Bounds.Width - 2, e.Bounds.Height - 3);
+            Rectangle tabRect = Rectangle.Inflate(e.Bounds, -3, -4);
+            if (tabRect.Height < 24) tabRect.Height = Math.Max(24, e.Bounds.Height - 2);
             using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, tabRect);
-            using (var pen = new Pen(border)) e.Graphics.DrawRectangle(pen, tabRect.X, tabRect.Y, tabRect.Width - 1, tabRect.Height - 1);
-            Rectangle textRect = new Rectangle(e.Bounds.Left + 10, e.Bounds.Top + 5, Math.Max(10, e.Bounds.Width - 34), e.Bounds.Height - 8);
-            TextRenderer.DrawText(e.Graphics, page.Text, documentTabs.Font, textRect, fore, TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+            using (var pen = new Pen(border)) e.Graphics.DrawLine(pen, tabRect.Left, tabRect.Bottom - 1, tabRect.Right - 1, tabRect.Bottom - 1);
+            if (selected)
+            {
+                using (var pen = new Pen(accent, 2f)) e.Graphics.DrawLine(pen, tabRect.Left + 8, tabRect.Top, tabRect.Right - 8, tabRect.Top);
+            }
+            Rectangle textRect = new Rectangle(tabRect.Left + 10, tabRect.Top + 1, Math.Max(10, tabRect.Width - 34), Math.Max(18, tabRect.Height - 2));
+            TextRenderer.DrawText(e.Graphics, page.Text, documentTabs.Font, textRect, fore, TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix);
             Rectangle closeRect = GetTabCloseRect(e.Index);
             TextRenderer.DrawText(e.Graphics, "×", outlineBoldFont ?? documentTabs.Font, closeRect, fore, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
@@ -649,16 +824,18 @@ namespace MDreader
         {
             if (navigationTabs == null || e.Index < 0 || e.Index >= navigationTabs.TabPages.Count) return;
             bool selected = e.Index == navigationTabs.SelectedIndex;
-            Color baseBack = darkMode ? Color.FromArgb(16, 23, 31) : Color.FromArgb(238, 242, 246);
-            Color back = selected ? (darkMode ? Color.FromArgb(28, 37, 49) : Color.White) : baseBack;
-            Color fore = selected ? (darkMode ? Color.FromArgb(236, 242, 249) : Color.FromArgb(24, 32, 41)) : (darkMode ? Color.FromArgb(155, 167, 183) : Color.FromArgb(74, 86, 101));
-            Color border = darkMode ? Color.FromArgb(45, 56, 70) : Color.FromArgb(196, 207, 220);
+            Color baseBack = darkMode ? Color.FromArgb(13, 19, 27) : Color.FromArgb(238, 242, 246);
+            Color back = selected ? (darkMode ? Color.FromArgb(18, 27, 38) : Color.White) : baseBack;
+            Color fore = selected ? (darkMode ? Color.FromArgb(235, 241, 248) : Color.FromArgb(24, 32, 41)) : (darkMode ? Color.FromArgb(142, 154, 170) : Color.FromArgb(74, 86, 101));
+            Color border = darkMode ? Color.FromArgb(25, 36, 48) : Color.FromArgb(196, 207, 220);
+            Color accent = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
             using (var brush = new SolidBrush(baseBack)) e.Graphics.FillRectangle(brush, e.Bounds);
             Rectangle tabRect = new Rectangle(e.Bounds.Left + 1, e.Bounds.Top + 3, e.Bounds.Width - 2, e.Bounds.Height - 4);
             using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, tabRect);
+            using (var pen = new Pen(border)) e.Graphics.DrawLine(pen, tabRect.Left, tabRect.Bottom - 1, tabRect.Right - 1, tabRect.Bottom - 1);
             if (selected)
             {
-                using (var pen = new Pen(border)) e.Graphics.DrawRectangle(pen, tabRect.X, tabRect.Y, tabRect.Width - 1, tabRect.Height - 1);
+                using (var pen = new Pen(accent, 2f)) e.Graphics.DrawLine(pen, tabRect.Left + 8, tabRect.Bottom - 2, tabRect.Right - 8, tabRect.Bottom - 2);
             }
             TextRenderer.DrawText(e.Graphics, navigationTabs.TabPages[e.Index].Text, navigationTabs.Font, tabRect, fore, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
@@ -666,7 +843,9 @@ namespace MDreader
         private Rectangle GetTabCloseRect(int index)
         {
             Rectangle bounds = documentTabs.GetTabRect(index);
-            return new Rectangle(bounds.Right - 24, bounds.Top + 6, 16, 16);
+            int size = 16;
+            int y = bounds.Top + Math.Max(2, (bounds.Height - size) / 2);
+            return new Rectangle(bounds.Right - 26, y, size, size);
         }
 
         private void OnDocumentTabMouseDown(object sender, MouseEventArgs e)
@@ -690,6 +869,7 @@ namespace MDreader
             {
                 var result = MessageBox.Show(this, "当前标签尚未保存，是否先保存？", "MDreader", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning);
                 if (result == DialogResult.Cancel) return;
+                if (result == DialogResult.No) DeleteDraftForDocument(activeDocument);
                 if (result == DialogResult.Yes)
                 {
                     Save();
@@ -733,7 +913,12 @@ namespace MDreader
             if (result == DialogResult.Cancel) return false;
             if (result == DialogResult.No)
             {
-                for (int i = 0; i < openDocuments.Count; i++) openDocuments[i].Dirty = false;
+                for (int i = 0; i < openDocuments.Count; i++)
+                {
+                    DeleteDraftForDocument(openDocuments[i]);
+                    openDocuments[i].Dirty = false;
+                    UpdateDocumentTabTitle(openDocuments[i]);
+                }
                 dirty = false;
                 return true;
             }
@@ -754,10 +939,14 @@ namespace MDreader
         {
             if (autoSaveTimer != null) autoSaveTimer.Stop();
             if (outlineRefreshTimer != null) outlineRefreshTimer.Stop();
+            CancelBackgroundAutoSave();
             if (string.IsNullOrWhiteSpace(currentFile)) { SaveAs(); return; }
             try
             {
-                File.WriteAllText(currentFile, editor.Text, new UTF8Encoding(false));
+                string path = currentFile;
+                string text = editor.Text;
+                WriteSavedFileWithBackup(path, text, true);
+                DeleteDraftForDocument(activeDocument);
                 dirty = false;
                 UpdateActiveDocumentState();
                 AddRecentFile(currentFile);
@@ -770,7 +959,6 @@ namespace MDreader
                 MessageBox.Show(this, "保存失败：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
-
         private void SaveAs()
         {
             using (var dialog = new SaveFileDialog())
@@ -788,6 +976,74 @@ namespace MDreader
                 RenderAllNow();
             }
         }
+        private async void ShowBackupHistory()
+        {
+            if (string.IsNullOrWhiteSpace(currentFile))
+            {
+                MessageBox.Show(this, "未命名文档还没有可恢复的已保存文件历史。请先保存为文件。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!File.Exists(currentFile))
+            {
+                MessageBox.Show(this, "当前文件不存在，无法读取历史备份。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            await FlushActivePreviewEditAsync();
+
+            using (var dialog = new BackupHistoryForm(GetSavedFileBackups(), currentFile, editor.Text, darkMode, Font))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                RestoreBackupVersion(dialog.SelectedBackup);
+            }
+        }
+
+        private void RestoreBackupVersion(SavedFileBackupEntry entry)
+        {
+            if (entry == null) return;
+            string restoredText;
+            try
+            {
+                restoredText = GetSavedFileBackups().ReadBackupText(entry);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法读取选中的备份：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            var result = MessageBox.Show(this,
+                "将用选中的历史版本替换当前文档内容。\r\n\r\n当前编辑内容会先额外保存为一份历史备份，方便撤回。是否继续？",
+                "恢复历史备份",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (result != DialogResult.Yes) return;
+
+            try
+            {
+                if (autoSaveTimer != null) autoSaveTimer.Stop();
+                CancelBackgroundAutoSave();
+                GetSavedFileBackups().SaveSnapshot(currentFile, editor.Text);
+
+                formattingEditor = true;
+                try { editor.Text = NormalizeForEditor(restoredText); }
+                finally { formattingEditor = false; }
+
+                dirty = true;
+                UpdateActiveDocumentState();
+                if (!string.IsNullOrEmpty(activeSearchQuery)) BuildSearchResults(activeSearchQuery, false);
+                RenderAllNow();
+                ApplyEditorHighlighting();
+                QueueAutoSave();
+                UpdateStatus();
+                MessageBox.Show(this, "已恢复选中的历史版本。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "恢复历史备份失败：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
         private string GetCurrentWorkspaceDirectory()
         {
             if (!string.IsNullOrWhiteSpace(fileWorkspaceDirectory) && Directory.Exists(fileWorkspaceDirectory)) return fileWorkspaceDirectory;
@@ -799,7 +1055,72 @@ namespace MDreader
             return Directory.GetCurrentDirectory();
         }
 
-        private void RefreshFileList()
+        private async void RefreshFileList()
+        {
+            if (fileTree == null) return;
+            CancelFileTreeRefresh();
+            int refreshVersion = ++fileTreeRefreshVersion;
+            var cancellation = new System.Threading.CancellationTokenSource();
+            fileTreeRefreshCancellation = cancellation;
+            string directory = GetCurrentWorkspaceDirectory();
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                DisposeWorkspaceWatcher();
+                ShowFileTreeMessage("当前工作区不可用");
+                if (fileTreeRefreshCancellation == cancellation) fileTreeRefreshCancellation = null;
+                return;
+            }
+
+            UpdateWorkspaceWatcher(directory);
+            ShowFileTreeLoading(directory);
+
+            WorkspaceFileListSnapshot snapshot = null;
+            try
+            {
+                snapshot = await Task.Factory.StartNew(delegate
+                {
+                    bool truncated;
+                    List<string> files = CollectWorkspaceDocumentFiles(directory, 1000, out truncated, cancellation.Token);
+                    return new WorkspaceFileListSnapshot { Directory = directory, Files = files, Truncated = truncated };
+                }, cancellation.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                if (refreshVersion == fileTreeRefreshVersion) ShowFileTreeMessage("文件树加载失败");
+                return;
+            }
+            finally
+            {
+                if (fileTreeRefreshCancellation == cancellation) fileTreeRefreshCancellation = null;
+            }
+
+            if (IsDisposed || cancellation.IsCancellationRequested || refreshVersion != fileTreeRefreshVersion || snapshot == null) return;
+            ApplyFileTreeSnapshot(snapshot);
+        }
+
+        private void CancelFileTreeRefresh()
+        {
+            fileTreeRefreshVersion++;
+            if (fileTreeRefreshCancellation == null) return;
+            try { fileTreeRefreshCancellation.Cancel(); }
+            catch { }
+            fileTreeRefreshCancellation = null;
+        }
+
+        private TreeNode CreateWorkspaceRootNode(string directory)
+        {
+            string rootName = Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrWhiteSpace(rootName)) rootName = directory;
+            TreeNode workspaceRoot = new TreeNode(rootName);
+            workspaceRoot.ToolTipText = directory;
+            return workspaceRoot;
+        }
+
+        private void ShowFileTreeMessage(string message)
         {
             if (fileTree == null) return;
             updatingFileList = true;
@@ -808,29 +1129,68 @@ namespace MDreader
             {
                 fileTree.BeginUpdate();
                 fileTree.Nodes.Clear();
-                string directory = GetCurrentWorkspaceDirectory();
-                if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return;
+                fileTree.Nodes.Add(new TreeNode(message));
+            }
+            finally
+            {
+                fileTree.EndUpdate();
+                SetControlRedraw(fileTree, true);
+                fileTree.Invalidate();
+                updatingFileList = false;
+            }
+        }
 
+        private void ShowFileTreeLoading(string directory)
+        {
+            if (fileTree == null) return;
+            updatingFileList = true;
+            SetControlRedraw(fileTree, false);
+            try
+            {
+                fileTree.BeginUpdate();
+                fileTree.Nodes.Clear();
                 TreeNode recentRoot = new TreeNode("最近文件");
                 fileTree.Nodes.Add(recentRoot);
                 AddRecentFilesToTree(recentRoot);
+                TreeNode workspaceRoot = CreateWorkspaceRootNode(directory);
+                workspaceRoot.Nodes.Add(new TreeNode("正在加载..."));
+                fileTree.Nodes.Add(workspaceRoot);
+                recentRoot.Expand();
+                workspaceRoot.Expand();
+            }
+            finally
+            {
+                fileTree.EndUpdate();
+                SetControlRedraw(fileTree, true);
+                fileTree.Invalidate();
+                updatingFileList = false;
+            }
+        }
 
-                string rootName = Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                if (string.IsNullOrWhiteSpace(rootName)) rootName = directory;
-                TreeNode workspaceRoot = new TreeNode(rootName);
-                workspaceRoot.ToolTipText = directory;
+        private void ApplyFileTreeSnapshot(WorkspaceFileListSnapshot snapshot)
+        {
+            if (fileTree == null || snapshot == null) return;
+            updatingFileList = true;
+            SetControlRedraw(fileTree, false);
+            try
+            {
+                fileTree.BeginUpdate();
+                fileTree.Nodes.Clear();
+                TreeNode recentRoot = new TreeNode("最近文件");
+                fileTree.Nodes.Add(recentRoot);
+                AddRecentFilesToTree(recentRoot);
+                TreeNode workspaceRoot = CreateWorkspaceRootNode(snapshot.Directory);
                 fileTree.Nodes.Add(workspaceRoot);
 
-                bool truncated;
-                List<string> files = CollectWorkspaceDocumentFiles(1000, out truncated);
                 TreeNode selectedNode = null;
+                List<string> files = snapshot.Files ?? new List<string>();
                 for (int i = 0; i < files.Count; i++)
                 {
-                    TreeNode node = AddFileToWorkspaceTree(workspaceRoot, directory, files[i]);
+                    TreeNode node = AddFileToWorkspaceTree(workspaceRoot, snapshot.Directory, files[i]);
                     if (!string.IsNullOrWhiteSpace(currentFile) && string.Equals(files[i], currentFile, StringComparison.OrdinalIgnoreCase)) selectedNode = node;
                 }
                 if (files.Count == 0) workspaceRoot.Nodes.Add(new TreeNode("当前工作区没有 Markdown 文档"));
-                if (truncated) workspaceRoot.Nodes.Add(new TreeNode("仅显示前 1000 个文档"));
+                if (snapshot.Truncated) workspaceRoot.Nodes.Add(new TreeNode("仅显示前 1000 个文档"));
 
                 recentRoot.Expand();
                 workspaceRoot.Expand();
@@ -842,12 +1202,9 @@ namespace MDreader
             }
             finally
             {
-                if (fileTree != null)
-                {
-                    fileTree.EndUpdate();
-                    SetControlRedraw(fileTree, true);
-                    fileTree.Invalidate();
-                }
+                fileTree.EndUpdate();
+                SetControlRedraw(fileTree, true);
+                fileTree.Invalidate();
                 updatingFileList = false;
             }
         }
@@ -876,10 +1233,13 @@ namespace MDreader
             for (int i = 0; i < parts.Length - 1; i++)
             {
                 if (string.IsNullOrWhiteSpace(parts[i])) continue;
+                string folderPath = directory;
+                for (int p = 0; p <= i; p++) folderPath = Path.Combine(folderPath, parts[p]);
                 TreeNode child = FindChildFolderNode(parent, parts[i]);
                 if (child == null)
                 {
                     child = new TreeNode(parts[i]);
+                    child.ToolTipText = folderPath;
                     parent.Nodes.Add(child);
                 }
                 parent = child;
@@ -904,15 +1264,20 @@ namespace MDreader
 
         private List<string> CollectWorkspaceDocumentFiles(int limit, out bool truncated)
         {
+            return CollectWorkspaceDocumentFiles(GetCurrentWorkspaceDirectory(), limit, out truncated, System.Threading.CancellationToken.None);
+        }
+
+        private List<string> CollectWorkspaceDocumentFiles(string root, int limit, out bool truncated, System.Threading.CancellationToken cancellationToken)
+        {
             truncated = false;
             var result = new List<string>();
-            string root = GetCurrentWorkspaceDirectory();
             if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) return result;
 
             var pending = new Queue<string>();
             pending.Enqueue(root);
             while (pending.Count > 0)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 string directory = pending.Dequeue();
                 string[] files;
                 try { files = Directory.GetFiles(directory, "*.*", SearchOption.TopDirectoryOnly); }
@@ -920,6 +1285,7 @@ namespace MDreader
                 Array.Sort(files, StringComparer.CurrentCultureIgnoreCase);
                 for (int i = 0; i < files.Length; i++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (!IsReadableDocumentFile(files[i])) continue;
                     result.Add(files[i]);
                     if (result.Count >= limit)
@@ -936,6 +1302,7 @@ namespace MDreader
                 Array.Sort(directories, StringComparer.CurrentCultureIgnoreCase);
                 for (int i = 0; i < directories.Length; i++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (!ShouldSkipWorkspaceDirectory(directories[i])) pending.Enqueue(directories[i]);
                 }
             }
@@ -982,6 +1349,411 @@ namespace MDreader
             if (string.IsNullOrWhiteSpace(path)) return;
             OpenFile(path);
         }
+
+        private void OnFileTreeItemDrag(object sender, ItemDragEventArgs e)
+        {
+            TreeNode node = e.Item as TreeNode;
+            string path = GetTreeNodeFilePath(node);
+            if (string.IsNullOrWhiteSpace(path)) return;
+            fileTree.DoDragDrop(node, DragDropEffects.Move);
+        }
+
+        private void OnFileTreeDragEnter(object sender, DragEventArgs e)
+        {
+            UpdateFileTreeDragEffect(e);
+        }
+
+        private void OnFileTreeDragOver(object sender, DragEventArgs e)
+        {
+            UpdateFileTreeDragEffect(e);
+        }
+
+        private void OnFileTreeDragDrop(object sender, DragEventArgs e)
+        {
+            if (fileTree == null || e == null) return;
+            TreeNode sourceNode = GetDraggedTreeNode(e);
+            string sourcePath = GetTreeNodeFilePath(sourceNode);
+            TreeNode targetNode = fileTree.GetNodeAt(fileTree.PointToClient(new Point(e.X, e.Y)));
+            string targetDirectory = GetTreeDropDirectory(targetNode);
+            if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(targetDirectory) || !Directory.Exists(targetDirectory)) return;
+
+            string targetPath = Path.Combine(targetDirectory, Path.GetFileName(sourcePath));
+            MoveTreeFile(sourcePath, targetPath);
+        }
+
+        private void UpdateFileTreeDragEffect(DragEventArgs e)
+        {
+            if (fileTree == null || e == null)
+            {
+                if (e != null) e.Effect = DragDropEffects.None;
+                return;
+            }
+
+            TreeNode sourceNode = GetDraggedTreeNode(e);
+            string sourcePath = GetTreeNodeFilePath(sourceNode);
+            TreeNode targetNode = fileTree.GetNodeAt(fileTree.PointToClient(new Point(e.X, e.Y)));
+            string targetDirectory = GetTreeDropDirectory(targetNode);
+            bool canMove = CanMoveTreeFileToDirectory(sourcePath, targetDirectory);
+            e.Effect = canMove ? DragDropEffects.Move : DragDropEffects.None;
+            if (canMove && targetNode != null && fileTree.SelectedNode != targetNode)
+            {
+                suppressFileTreeOpen = true;
+                try { fileTree.SelectedNode = targetNode; }
+                finally { suppressFileTreeOpen = false; }
+            }
+        }
+
+        private TreeNode GetDraggedTreeNode(DragEventArgs e)
+        {
+            if (e == null || e.Data == null) return null;
+            return e.Data.GetData(typeof(TreeNode)) as TreeNode;
+        }
+
+        private string GetTreeDropDirectory(TreeNode node)
+        {
+            if (node == null || !IsWorkspaceTreeNode(node)) return null;
+            string filePath = GetTreeNodeFilePath(node);
+            if (!string.IsNullOrWhiteSpace(filePath)) return Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrWhiteSpace(node.ToolTipText) && Directory.Exists(node.ToolTipText)) return node.ToolTipText;
+            return null;
+        }
+
+        private bool IsWorkspaceTreeNode(TreeNode node)
+        {
+            if (fileTree == null || node == null || fileTree.Nodes.Count < 2) return false;
+            TreeNode workspaceRoot = fileTree.Nodes[1];
+            while (node != null)
+            {
+                if (node == workspaceRoot) return true;
+                node = node.Parent;
+            }
+            return false;
+        }
+
+        private bool CanMoveTreeFileToDirectory(string sourcePath, string targetDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(targetDirectory)) return false;
+            if (!File.Exists(sourcePath) || !Directory.Exists(targetDirectory)) return false;
+            if (!IsReadableDocumentFile(sourcePath)) return false;
+            string sourceDirectory = Path.GetDirectoryName(sourcePath);
+            if (string.Equals(Path.GetFullPath(sourceDirectory), Path.GetFullPath(targetDirectory), StringComparison.OrdinalIgnoreCase)) return false;
+            string targetPath = Path.Combine(targetDirectory, Path.GetFileName(sourcePath));
+            return !string.Equals(Path.GetFullPath(sourcePath), Path.GetFullPath(targetPath), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void MoveTreeFile(string sourcePath, string targetPath)
+        {
+            if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(targetPath)) return;
+            if (!File.Exists(sourcePath)) return;
+            string targetDirectory = Path.GetDirectoryName(targetPath);
+            if (string.IsNullOrWhiteSpace(targetDirectory) || !Directory.Exists(targetDirectory)) return;
+            if (File.Exists(targetPath))
+            {
+                MessageBox.Show(this, "目标文件夹已有同名文件。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                FlushDeferredDocumentWork();
+                File.Move(sourcePath, targetPath);
+                ReplaceOpenDocumentPath(sourcePath, targetPath);
+                ReplaceRecentFilePath(sourcePath, targetPath);
+                RefreshFileList();
+                SaveSession();
+                UpdateStatus();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "移动失败：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        private void OnFileTreeNodeMouseClick(object sender, TreeNodeMouseClickEventArgs e)
+        {
+            if (e.Button != MouseButtons.Right || fileTree == null || e.Node == null) return;
+            suppressFileTreeOpen = true;
+            try { fileTree.SelectedNode = e.Node; }
+            finally { suppressFileTreeOpen = false; }
+            ShowFileTreeContextMenu(e.Node, e.Location);
+        }
+
+        private void ShowFileTreeContextMenu(TreeNode node, Point location)
+        {
+            if (fileTree == null || node == null) return;
+            string filePath = GetTreeNodeFilePath(node);
+            string directory = GetTreeNodeDirectory(node);
+            var menu = new ContextMenuStrip();
+            menu.Closed += delegate { menu.Dispose(); };
+
+            if (!string.IsNullOrWhiteSpace(filePath))
+            {
+                menu.Items.Add(MakeContextItem("打开", delegate { OpenFile(filePath); }, true));
+                menu.Items.Add(MakeContextItem("重命名", delegate { RenameTreeFile(filePath); }, true));
+                menu.Items.Add(MakeContextItem("删除", delegate { DeleteTreeFile(filePath); }, true));
+                menu.Items.Add(new ToolStripSeparator());
+            }
+            menu.Items.Add(MakeContextItem("新建 Markdown", delegate { CreateMarkdownFileInDirectory(directory); }, !string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory)));
+            menu.Items.Add(MakeContextItem("在资源管理器中显示", delegate { RevealTreePath(string.IsNullOrWhiteSpace(filePath) ? directory : filePath); }, (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath)) || (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))));
+            menu.Items.Add(MakeContextItem("刷新文件树", delegate { RefreshFileList(); }, true));
+
+            ApplyToolStripTheme(menu, darkMode ? Color.FromArgb(8, 12, 17) : Color.FromArgb(245, 247, 250), darkMode ? Color.FromArgb(222, 230, 240) : Color.FromArgb(31, 42, 55), darkMode ? Color.FromArgb(14, 20, 28) : Color.White, darkMode ? Color.FromArgb(25, 36, 48) : Color.FromArgb(196, 207, 220));
+            menu.Show(fileTree, location);
+        }
+
+        private ToolStripMenuItem MakeContextItem(string text, EventHandler handler, bool enabled)
+        {
+            var item = new ToolStripMenuItem(text);
+            item.Enabled = enabled;
+            item.Click += handler;
+            return item;
+        }
+
+        private string GetTreeNodeFilePath(TreeNode node)
+        {
+            string path = node == null ? null : node.Tag as string;
+            return !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
+        }
+
+        private string GetTreeNodeDirectory(TreeNode node)
+        {
+            string filePath = GetTreeNodeFilePath(node);
+            if (!string.IsNullOrWhiteSpace(filePath)) return Path.GetDirectoryName(filePath);
+            if (node != null && !string.IsNullOrWhiteSpace(node.ToolTipText) && Directory.Exists(node.ToolTipText)) return node.ToolTipText;
+            return GetCurrentWorkspaceDirectory();
+        }
+
+        private void CreateMarkdownFileInDirectory(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return;
+            string name = Prompt.Show("新建 Markdown", "文件名");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            name = MakeSafeFileName(name.Trim());
+            if (string.IsNullOrWhiteSpace(Path.GetExtension(name))) name += ".md";
+            string path = Path.Combine(directory, name);
+            if (File.Exists(path))
+            {
+                MessageBox.Show(this, "同名文件已存在。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                File.WriteAllText(path, "# " + Path.GetFileNameWithoutExtension(name) + Environment.NewLine + Environment.NewLine, new UTF8Encoding(false));
+                RefreshFileList();
+                OpenFile(path);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "新建文件失败：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void RenameTreeFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
+            string name = Prompt.Show("重命名", "新文件名");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            name = MakeSafeFileName(name.Trim());
+            if (string.IsNullOrWhiteSpace(Path.GetExtension(name))) name += Path.GetExtension(path);
+            string target = Path.Combine(Path.GetDirectoryName(path), name);
+            if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase)) return;
+            if (File.Exists(target))
+            {
+                MessageBox.Show(this, "同名文件已存在。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                FlushDeferredDocumentWork();
+                File.Move(path, target);
+                ReplaceOpenDocumentPath(path, target);
+                ReplaceRecentFilePath(path, target);
+                RefreshFileList();
+                SaveSession();
+                UpdateStatus();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "重命名失败：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void DeleteTreeFile(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
+            var result = MessageBox.Show(this, "确定要永久删除这个文件吗？\r\n" + path, "MDreader", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (result != DialogResult.Yes) return;
+            try
+            {
+                File.Delete(path);
+                CloseDeletedOpenDocument(path);
+                RemoveRecentFile(path);
+                RefreshFileList();
+                SaveSession();
+                UpdateStatus();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "删除失败：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void RevealTreePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try
+            {
+                if (File.Exists(path)) Process.Start("explorer.exe", "/select,\"" + path + "\"");
+                else if (Directory.Exists(path)) Process.Start("explorer.exe", "\"" + path + "\"");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法打开资源管理器：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void ReplaceOpenDocumentPath(string oldPath, string newPath)
+        {
+            for (int i = 0; i < openDocuments.Count; i++)
+            {
+                DocumentState doc = openDocuments[i];
+                if (doc == null || string.IsNullOrWhiteSpace(doc.Path)) continue;
+                if (!string.Equals(Path.GetFullPath(doc.Path), Path.GetFullPath(oldPath), StringComparison.OrdinalIgnoreCase)) continue;
+                doc.Path = newPath;
+                if (doc == activeDocument) currentFile = newPath;
+                UpdateDocumentTabTitle(doc);
+            }
+        }
+
+        private void ReplaceRecentFilePath(string oldPath, string newPath)
+        {
+            for (int i = 0; i < recentFiles.Count; i++)
+            {
+                if (string.Equals(recentFiles[i], oldPath, StringComparison.OrdinalIgnoreCase)) recentFiles[i] = newPath;
+            }
+            SaveRecentFiles();
+            UpdateRecentFilesMenu();
+        }
+
+        private void RemoveRecentFile(string path)
+        {
+            for (int i = recentFiles.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(recentFiles[i], path, StringComparison.OrdinalIgnoreCase)) recentFiles.RemoveAt(i);
+            }
+            SaveRecentFiles();
+            UpdateRecentFilesMenu();
+        }
+
+        private void CloseDeletedOpenDocument(string path)
+        {
+            for (int i = openDocuments.Count - 1; i >= 0; i--)
+            {
+                DocumentState doc = openDocuments[i];
+                if (doc == null || string.IsNullOrWhiteSpace(doc.Path)) continue;
+                if (!string.Equals(Path.GetFullPath(doc.Path), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) continue;
+                if (doc.Tab != null) documentTabs.TabPages.Remove(doc.Tab);
+                openDocuments.RemoveAt(i);
+                if (doc == activeDocument) activeDocument = null;
+            }
+            if (activeDocument == null)
+            {
+                if (openDocuments.Count > 0) SelectDocument(openDocuments[0]);
+                else SetDocument(Sample(), null, false);
+            }
+        }
+
+        private void UpdateWorkspaceWatcher(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                DisposeWorkspaceWatcher();
+                return;
+            }
+
+            string fullPath;
+            try { fullPath = Path.GetFullPath(directory); }
+            catch { return; }
+            if (string.Equals(watchedWorkspaceDirectory, fullPath, StringComparison.OrdinalIgnoreCase)) return;
+
+            DisposeWorkspaceWatcher();
+            watchedWorkspaceDirectory = fullPath;
+            try
+            {
+                workspaceWatcher = new FileSystemWatcher(fullPath);
+                workspaceWatcher.IncludeSubdirectories = true;
+                workspaceWatcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName;
+                workspaceWatcher.Created += OnWorkspaceFileChanged;
+                workspaceWatcher.Deleted += OnWorkspaceFileChanged;
+                workspaceWatcher.Renamed += OnWorkspaceFileRenamed;
+                workspaceWatcher.EnableRaisingEvents = true;
+            }
+            catch
+            {
+                DisposeWorkspaceWatcher();
+            }
+        }
+
+        private void DisposeWorkspaceWatcher()
+        {
+            if (workspaceWatcher != null)
+            {
+                try { workspaceWatcher.EnableRaisingEvents = false; }
+                catch { }
+                workspaceWatcher.Created -= OnWorkspaceFileChanged;
+                workspaceWatcher.Deleted -= OnWorkspaceFileChanged;
+                workspaceWatcher.Renamed -= OnWorkspaceFileRenamed;
+                workspaceWatcher.Dispose();
+                workspaceWatcher = null;
+            }
+            watchedWorkspaceDirectory = null;
+        }
+
+        private void OnWorkspaceFileChanged(object sender, FileSystemEventArgs e)
+        {
+            if (e == null || e.ChangeType == WatcherChangeTypes.Changed || !ShouldRefreshForWatcherPath(e.FullPath)) return;
+            QueueFileTreeRefreshFromWatcher();
+        }
+
+        private void OnWorkspaceFileRenamed(object sender, RenamedEventArgs e)
+        {
+            if (e == null) return;
+            if (!ShouldRefreshForWatcherPath(e.FullPath) && !ShouldRefreshForWatcherPath(e.OldFullPath)) return;
+            QueueFileTreeRefreshFromWatcher();
+        }
+
+        private bool ShouldRefreshForWatcherPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            try
+            {
+                if (Directory.Exists(path)) return true;
+                string ext = Path.GetExtension(path);
+                if (string.IsNullOrWhiteSpace(ext)) return true;
+                return IsReadableDocumentFile(path);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void QueueFileTreeRefreshFromWatcher()
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new MethodInvoker(QueueFileTreeRefreshFromWatcher)); }
+                catch { }
+                return;
+            }
+            if (fileTreeRefreshTimer == null)
+            {
+                RefreshFileList();
+                return;
+            }
+            fileTreeRefreshTimer.Stop();
+            fileTreeRefreshTimer.Start();
+        }
         private string GetStateDirectory()
         {
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MDreader");
@@ -991,6 +1763,212 @@ namespace MDreader
         private string GetStateFilePath(string name)
         {
             return Path.Combine(GetStateDirectory(), name);
+        }
+
+        private void LoadUserSettings()
+        {
+            try
+            {
+                string path = GetStateFilePath("settings.txt");
+                if (!File.Exists(path)) return;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (line.StartsWith("darkMode=", StringComparison.Ordinal))
+                    {
+                        darkMode = ParseStoredBoolean(line.Substring("darkMode=".Length), darkMode);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SaveUserSettings()
+        {
+            try
+            {
+                Directory.CreateDirectory(GetStateDirectory());
+                string[] lines = new string[]
+                {
+                    "darkMode=" + (darkMode ? "true" : "false")
+                };
+                File.WriteAllLines(GetStateFilePath("settings.txt"), lines, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private bool ParseStoredBoolean(string value, bool fallback)
+        {
+            value = (value ?? string.Empty).Trim();
+            if (string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) || value == "1" || string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(value, "false", StringComparison.OrdinalIgnoreCase) || value == "0" || string.Equals(value, "no", StringComparison.OrdinalIgnoreCase)) return false;
+            return fallback;
+        }
+
+        private string GetDraftDirectory()
+        {
+            return Path.Combine(GetStateDirectory(), "drafts");
+        }
+
+        private string GetDraftFilePath(string draftId)
+        {
+            return Path.Combine(GetDraftDirectory(), draftId + ".md");
+        }
+
+        private SavedFileBackupStore GetSavedFileBackups()
+        {
+            if (savedFileBackups == null) savedFileBackups = new SavedFileBackupStore(GetStateDirectory());
+            return savedFileBackups;
+        }
+
+        private void WriteSavedFileWithBackup(string path, string text, bool forceBackup)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            lock (filePersistenceLock)
+            {
+                GetSavedFileBackups().BackupBeforeOverwrite(path, text ?? string.Empty, forceBackup);
+                File.WriteAllText(path, text ?? string.Empty, new UTF8Encoding(false));
+            }
+        }
+
+        private void BackupCurrentFileBeforeSave(bool force)
+        {
+            if (string.IsNullOrWhiteSpace(currentFile) || editor == null) return;
+            lock (filePersistenceLock)
+            {
+                GetSavedFileBackups().BackupBeforeOverwrite(currentFile, editor.Text, force);
+            }
+        }
+        private void EnsureDraftId(DocumentState doc)
+        {
+            if (doc == null) return;
+            if (string.IsNullOrWhiteSpace(doc.DraftId)) doc.DraftId = Guid.NewGuid().ToString("N");
+        }
+
+        private bool SaveDraftForActiveDocument()
+        {
+            if (activeDocument == null || editor == null) return false;
+            activeDocument.Path = currentFile;
+            activeDocument.Text = editor.Text;
+            activeDocument.Dirty = dirty;
+            if (activeDocument.Dirty && string.IsNullOrWhiteSpace(activeDocument.Path)) EnsureDraftId(activeDocument);
+            UpdateDocumentTabTitle(activeDocument);
+            return SaveDraftForDocument(activeDocument);
+        }
+
+        private bool SaveDraftForDocument(DocumentState doc)
+        {
+            if (doc == null) return false;
+            if (!string.IsNullOrWhiteSpace(doc.Path) || !doc.Dirty) return false;
+            string text = doc.Text ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                DeleteDraftForDocument(doc);
+                return false;
+            }
+
+            try
+            {
+                EnsureDraftId(doc);
+                WriteDraftFile(GetDraftFilePath(doc.DraftId), text);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void WriteDraftFile(string draftPath, string text)
+        {
+            if (string.IsNullOrWhiteSpace(draftPath)) return;
+            lock (filePersistenceLock)
+            {
+                string dir = Path.GetDirectoryName(draftPath);
+                if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(draftPath, text ?? string.Empty, new UTF8Encoding(false));
+            }
+        }
+
+        private void DeleteDraftForDocument(DocumentState doc)
+        {
+            if (doc == null || string.IsNullOrWhiteSpace(doc.DraftId)) return;
+            try
+            {
+                string draftPath = GetDraftFilePath(doc.DraftId);
+                lock (filePersistenceLock)
+                {
+                    if (File.Exists(draftPath)) File.Delete(draftPath);
+                }
+            }
+            catch { }
+            doc.DraftId = null;
+        }
+
+        private bool TryRestoreDrafts()
+        {
+            string dir = GetDraftDirectory();
+            if (!Directory.Exists(dir)) return false;
+            string[] draftFiles;
+            try { draftFiles = Directory.GetFiles(dir, "*.md"); }
+            catch { return false; }
+            if (draftFiles.Length == 0) return false;
+
+            Array.Sort(draftFiles, delegate(string left, string right)
+            {
+                return DateTime.Compare(File.GetLastWriteTimeUtc(left), File.GetLastWriteTimeUtc(right));
+            });
+
+            var usableDrafts = new List<string>();
+            for (int i = 0; i < draftFiles.Length; i++)
+            {
+                try
+                {
+                    var info = new FileInfo(draftFiles[i]);
+                    if (info.Exists && info.Length > 0) usableDrafts.Add(draftFiles[i]);
+                }
+                catch { }
+            }
+            if (usableDrafts.Count == 0) return false;
+
+            var result = MessageBox.Show(this, "发现 " + usableDrafts.Count.ToString(CultureInfo.InvariantCulture) + " 个未命名草稿，是否恢复？\r\n\r\n选择“否”会保留草稿，下次空启动时仍会提示。", "MDreader", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (result != DialogResult.Yes) return false;
+
+            int restored = 0;
+            bool previousRestoring = restoringSession;
+            restoringSession = true;
+            try
+            {
+                for (int i = 0; i < usableDrafts.Count; i++)
+                {
+                    string draftPath = usableDrafts[i];
+                    string text;
+                    try { text = File.ReadAllText(draftPath, Encoding.UTF8); }
+                    catch { continue; }
+                    if (string.IsNullOrWhiteSpace(text)) continue;
+
+                    SetDocument(text, null, true);
+                    if (activeDocument != null)
+                    {
+                        activeDocument.DraftId = Path.GetFileNameWithoutExtension(draftPath);
+                        activeDocument.Text = NormalizeForEditor(text);
+                        activeDocument.Dirty = true;
+                        dirty = true;
+                        UpdateDocumentTabTitle(activeDocument);
+                    }
+                    restored++;
+                }
+            }
+            finally
+            {
+                restoringSession = previousRestoring;
+            }
+
+            if (restored == 0) return false;
+            UpdateStatus();
+            SaveSession();
+            return true;
         }
 
         private void LoadRecentFiles()
@@ -1344,6 +2322,122 @@ namespace MDreader
             task.ContinueWith(delegate(Task<string> faulted) { var ignored = faulted.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
         }
 
+        private async Task<bool> TryRunPreviewEditorCommandAsync(string command, string value)
+        {
+            if (!modernPreviewReady || modernPreview == null || modernPreview.CoreWebView2 == null) return false;
+            string script = "window.MDreaderRunEditorCommand ? window.MDreaderRunEditorCommand(" + JavaScriptString(command) + "," + JavaScriptString(value ?? string.Empty) + ") : false;";
+            try
+            {
+                Task<string> task = modernPreview.CoreWebView2.ExecuteScriptAsync(script);
+                Task completed = await Task.WhenAny(task, Task.Delay(350));
+                if (completed != task)
+                {
+                    ObservePreviewScriptTask(task);
+                    return false;
+                }
+                string result = await task;
+                return string.Equals(result, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private async void UndoText()
+        {
+            if (await TryRunPreviewEditorCommandAsync("undo", string.Empty)) return;
+            if (RestoreEditorUndoSnapshot()) return;
+            if (editor.CanUndo) editor.Undo();
+        }
+
+        private async void CutText()
+        {
+            if (await TryRunPreviewEditorCommandAsync("cut", string.Empty)) return;
+            editor.Cut();
+        }
+
+        private async void CopyText()
+        {
+            if (await TryRunPreviewEditorCommandAsync("copy", string.Empty)) return;
+            editor.Copy();
+        }
+
+        private async void PasteText()
+        {
+            if (TryPasteImageFromClipboard()) return;
+            string text = null;
+            try
+            {
+                if (Clipboard.ContainsText(TextDataFormat.UnicodeText)) text = Clipboard.GetText(TextDataFormat.UnicodeText);
+                else if (Clipboard.ContainsText()) text = Clipboard.GetText();
+            }
+            catch
+            {
+                text = null;
+            }
+
+            if (text != null && await TryRunPreviewEditorCommandAsync("pasteText", text)) return;
+            editor.Paste();
+        }
+
+        private async void SelectAllText()
+        {
+            if (await TryRunPreviewEditorCommandAsync("selectAll", string.Empty)) return;
+            editor.SelectAll();
+        }
+
+        private async void ApplyMarkdownStyle(string styleId)
+        {
+            MarkdownStyleDefinition style = MarkdownStyleCatalog.Find(styleId);
+            if (style == null) return;
+            if (await TryRunPreviewEditorCommandAsync("applyMarkdownStyle", BuildMarkdownStylePayload(style))) return;
+            ApplyMarkdownStyleToEditor(style);
+        }
+
+        private void ApplyMarkdownStyleToEditor(MarkdownStyleDefinition style)
+        {
+            if (editor == null || style == null) return;
+            MarkdownStyleResult result = MarkdownStyleApplier.Apply(editor.Text, editor.SelectionStart, editor.SelectionLength, style);
+            formattingEditor = true;
+            try
+            {
+                editor.Text = NormalizeForEditor(result.Text);
+                editor.SelectionStart = Math.Max(0, Math.Min(editor.TextLength, result.SelectionStart));
+                editor.SelectionLength = Math.Min(result.SelectionLength, Math.Max(0, editor.TextLength - editor.SelectionStart));
+            }
+            finally
+            {
+                formattingEditor = false;
+            }
+            dirty = true;
+            RenderAll();
+            QueueEditorHighlighting();
+            UpdateStatus();
+            editor.Focus();
+        }
+
+        private string BuildMarkdownStylePayload(MarkdownStyleDefinition style)
+        {
+            var builder = new StringBuilder();
+            builder.Append("{");
+            bool first = true;
+            AppendJsonProperty(builder, "mode", style.Mode, ref first);
+            AppendJsonProperty(builder, "prefix", style.Prefix, ref first);
+            AppendJsonProperty(builder, "suffix", style.Suffix, ref first);
+            AppendJsonProperty(builder, "placeholder", style.Placeholder, ref first);
+            AppendJsonProperty(builder, "block", style.Block, ref first);
+            builder.Append("}");
+            return builder.ToString();
+        }
+
+        private void AppendJsonProperty(StringBuilder builder, string name, string value, ref bool first)
+        {
+            if (!first) builder.Append(",");
+            first = false;
+            builder.Append(JavaScriptString(name)).Append(":").Append(JavaScriptString(value ?? string.Empty));
+        }
+
         private void CaptureLegacyPreviewScroll()
         {
             legacyPreviewScrollPending = false;
@@ -1388,8 +2482,19 @@ namespace MDreader
             int second = message.IndexOf('|', first + 1);
             if (first <= 0 || second <= first) return;
             string command = message.Substring(0, first);
+            WriteInteractionTestTrace("preview-message " + command);
             bool switchEdit = command.StartsWith("switch:", StringComparison.Ordinal);
-            bool rerender = string.Equals(command, "finish", StringComparison.Ordinal) || string.Equals(command, "save", StringComparison.Ordinal) || switchEdit;
+            bool insertLineEdit = command.StartsWith("insertline:", StringComparison.Ordinal);
+            bool deleteBlankEdit = command.StartsWith("deleteblank:", StringComparison.Ordinal);
+            bool tableAppendRowEdit = string.Equals(command, "tableappendrow", StringComparison.Ordinal);
+            bool tableAppendColumnEdit = string.Equals(command, "tableappendcolumn", StringComparison.Ordinal);
+            bool tableMoveRowEdit = command.StartsWith("tablemoverow:", StringComparison.Ordinal);
+            bool tableMoveColumnEdit = command.StartsWith("tablemovecolumn:", StringComparison.Ordinal);
+            bool tableCellEdit = command.StartsWith("tablecell:", StringComparison.Ordinal);
+            bool tableDeleteRowsEdit = command.StartsWith("tabledeleterows:", StringComparison.Ordinal);
+            bool tableDeleteColumnsEdit = command.StartsWith("tabledeletecolumns:", StringComparison.Ordinal);
+            bool undoEdit = string.Equals(command, "undo", StringComparison.Ordinal);
+            bool rerender = string.Equals(command, "finish", StringComparison.Ordinal) || string.Equals(command, "save", StringComparison.Ordinal) || switchEdit || insertLineEdit || deleteBlankEdit || tableAppendRowEdit || tableAppendColumnEdit || tableMoveRowEdit || tableMoveColumnEdit || tableCellEdit || tableDeleteRowsEdit || tableDeleteColumnsEdit || undoEdit;
             if (!rerender && !string.Equals(command, "autosync", StringComparison.Ordinal)) return;
             if (switchEdit)
             {
@@ -1402,14 +2507,356 @@ namespace MDreader
                 int targetLine;
                 if (parts.Length > 1 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out targetLine)) pendingPreviewEditStartLine = targetLine;
             }
+            else if (insertLineEdit)
+            {
+                pendingPreviewEditBlockId = -1;
+                pendingPreviewEditStartLine = -1;
+                int targetLine;
+                if (int.TryParse(command.Substring("insertline:".Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out targetLine)) pendingPreviewEditStartLine = Math.Max(0, targetLine);
+            }
+            else if (deleteBlankEdit)
+            {
+                pendingPreviewEditBlockId = -1;
+                pendingPreviewEditStartLine = -1;
+                int targetLine;
+                if (int.TryParse(command.Substring("deleteblank:".Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out targetLine)) pendingPreviewEditStartLine = Math.Max(0, targetLine);
+            }
             int id;
             if (!int.TryParse(message.Substring(first + 1, second - first - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out id)) return;
             string encoded = message.Substring(second + 1);
             string source;
             try { source = Uri.UnescapeDataString(encoded); }
             catch { source = encoded; }
-            ReplacePreviewBlockSource(id, source, rerender);
+            if (undoEdit)
+            {
+                RestoreEditorUndoSnapshot();
+                return;
+            }
+            if (tableAppendRowEdit)
+            {
+                AppendPreviewTableRow(id, source);
+                return;
+            }
+            if (tableAppendColumnEdit)
+            {
+                AppendPreviewTableColumn(id, source);
+                return;
+            }
+            if (tableMoveRowEdit)
+            {
+                int fromRow, toRow;
+                if (TryParseTableMoveCommand(command.Substring("tablemoverow:".Length), out fromRow, out toRow)) MovePreviewTableRow(id, fromRow, toRow, source);
+                return;
+            }
+            if (tableMoveColumnEdit)
+            {
+                int fromColumn, toColumn;
+                if (TryParseTableMoveCommand(command.Substring("tablemovecolumn:".Length), out fromColumn, out toColumn)) MovePreviewTableColumn(id, fromColumn, toColumn, source);
+                return;
+            }
+            if (tableCellEdit)
+            {
+                int row, column;
+                if (TryParseTableMoveCommand(command.Substring("tablecell:".Length), out row, out column)) UpdatePreviewTableCell(id, row, column, source);
+                return;
+            }
+            if (tableDeleteRowsEdit)
+            {
+                DeletePreviewTableRows(id, command.Substring("tabledeleterows:".Length), source);
+                return;
+            }
+            if (tableDeleteColumnsEdit)
+            {
+                DeletePreviewTableColumns(id, command.Substring("tabledeletecolumns:".Length), source);
+                return;
+            }
+            if (deleteBlankEdit) DeletePreviewBlankBlock(id, source, rerender);
+            else ReplacePreviewBlockSource(id, source, rerender);
             if (string.Equals(command, "save", StringComparison.Ordinal)) Save();
+        }
+
+        private void WriteInteractionTestTrace(string value)
+        {
+            string path = Environment.GetEnvironmentVariable("MDREADER_TEST_TRACE");
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try
+            {
+                File.AppendAllText(path, DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) + " " + (value ?? string.Empty) + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void RecordEditorUndoSnapshot()
+        {
+            if (editor == null) return;
+            string text = editor.Text ?? string.Empty;
+            if (editorUndoSnapshots.Count > 0 && string.Equals(editorUndoSnapshots.Peek().Text ?? string.Empty, text, StringComparison.Ordinal)) return;
+            editorUndoSnapshots.Push(new EditorUndoSnapshot { Text = text, SelectionStart = editor.SelectionStart });
+            while (editorUndoSnapshots.Count > 80)
+            {
+                var snapshots = editorUndoSnapshots.ToArray();
+                editorUndoSnapshots.Clear();
+                for (int i = snapshots.Length - 2; i >= 0; i--) editorUndoSnapshots.Push(snapshots[i]);
+            }
+        }
+
+        private bool RestoreEditorUndoSnapshot()
+        {
+            if (editor == null || editorUndoSnapshots.Count == 0) return false;
+            EditorUndoSnapshot snapshot = editorUndoSnapshots.Pop();
+            formattingEditor = true;
+            try
+            {
+                editor.Text = NormalizeForEditor(snapshot.Text ?? string.Empty);
+                editor.SelectionStart = Math.Max(0, Math.Min(editor.TextLength, snapshot.SelectionStart));
+                editor.SelectionLength = 0;
+            }
+            finally
+            {
+                formattingEditor = false;
+            }
+            dirty = true;
+            UpdateActiveDocumentState();
+            QueueAutoSave();
+            RenderAllNow();
+            ApplyEditorHighlighting();
+            UpdateStatus();
+            return true;
+        }
+        private void AppendPreviewTableRow(int id, string source)
+        {
+            MarkdownTableRange table;
+            if (!TryGetPreviewTable(id, source, out table)) return;
+            RecordEditorUndoSnapshot();
+            int rowIndex = MarkdownTableMutation.AppendRow(table.Rows, table.ColumnCount);
+            string formatted = FormatMarkdownTable(table.Rows, table.Alignments);
+            ReplaceCurrentTable(table, formatted, rowIndex + 1, 0);
+        }
+
+        private void AppendPreviewTableColumn(int id, string source)
+        {
+            MarkdownTableRange table;
+            if (!TryGetPreviewTable(id, source, out table)) return;
+            RecordEditorUndoSnapshot();
+            int columnIndex = MarkdownTableMutation.AppendColumn(table.Rows, ref table.Alignments, table.ColumnCount);
+            string formatted = FormatMarkdownTable(table.Rows, table.Alignments);
+            ReplaceCurrentTable(table, formatted, 0, columnIndex);
+        }
+
+        private bool TryParseTableMoveCommand(string value, out int from, out int to)
+        {
+            from = -1;
+            to = -1;
+            string[] parts = (value ?? string.Empty).Split(':');
+            return parts.Length >= 2
+                && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out from)
+                && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out to);
+        }
+
+        private void MovePreviewTableRow(int id, int fromRow, int toRow, string source)
+        {
+            MarkdownTableRange table;
+            if (!TryGetPreviewTable(id, source, out table)) return;
+            if (table.Rows.Count <= 2) return;
+            if (fromRow < 1 || fromRow >= table.Rows.Count) return;
+            if (toRow < 1 || toRow > table.Rows.Count) return;
+            if (toRow == fromRow || toRow == fromRow + 1) return;
+            RecordEditorUndoSnapshot();
+            int insertAt = MarkdownTableMutation.MoveRow(table.Rows, fromRow, toRow);
+            if (insertAt < 0) return;
+            string formatted = FormatMarkdownTable(table.Rows, table.Alignments);
+            ReplaceCurrentTable(table, formatted, insertAt + 1, 0);
+        }
+
+        private void MovePreviewTableColumn(int id, int fromColumn, int toColumn, string source)
+        {
+            MarkdownTableRange table;
+            if (!TryGetPreviewTable(id, source, out table)) return;
+            if (table.ColumnCount <= 1) return;
+            if (fromColumn < 0 || fromColumn >= table.ColumnCount) return;
+            if (toColumn < 0 || toColumn > table.ColumnCount) return;
+            if (toColumn == fromColumn || toColumn == fromColumn + 1) return;
+            RecordEditorUndoSnapshot();
+            int alignInsertAt = MarkdownTableMutation.MoveColumn(table.Rows, ref table.Alignments, table.ColumnCount, fromColumn, toColumn);
+            if (alignInsertAt < 0) return;
+            string formatted = FormatMarkdownTable(table.Rows, table.Alignments);
+            ReplaceCurrentTable(table, formatted, 0, alignInsertAt);
+        }
+
+        private void UpdatePreviewTableCell(int id, int row, int column, string value)
+        {
+            MarkdownTableRange table;
+            if (!TryGetPreviewTable(id, out table)) return;
+            RecordEditorUndoSnapshot();
+            row = Math.Max(0, Math.Min(table.Rows.Count - 1, row));
+            column = Math.Max(0, Math.Min(table.ColumnCount - 1, column));
+            var cells = new List<string>(table.Rows[row]);
+            while (cells.Count < table.ColumnCount) cells.Add(string.Empty);
+            cells[column] = NormalizeMarkdownNewlines(value ?? string.Empty).Replace("\n", " ").Trim();
+            table.Rows[row] = cells.ToArray();
+            string formatted = FormatMarkdownTable(table.Rows, table.Alignments);
+            int caretLineOffset = row == 0 ? 0 : row + 1;
+            ReplaceCurrentTable(table, formatted, caretLineOffset, column);
+        }
+
+        private List<int> ParseTableIndexList(string value, int minInclusive, int maxExclusive)
+        {
+            var indexes = new List<int>();
+            string[] parts = (value ?? string.Empty).Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int index;
+                if (!int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out index)) continue;
+                if (index < minInclusive || index >= maxExclusive) continue;
+                if (!indexes.Contains(index)) indexes.Add(index);
+            }
+            indexes.Sort();
+            return indexes;
+        }
+
+        private void DeletePreviewTableRows(int id, string value, string source)
+        {
+            MarkdownTableRange table;
+            if (!TryGetPreviewTable(id, source, out table)) return;
+            var indexes = ParseTableIndexList(value, 1, table.Rows.Count);
+            if (indexes.Count == 0) return;
+            RecordEditorUndoSnapshot();
+            for (int i = indexes.Count - 1; i >= 0; i--) table.Rows.RemoveAt(indexes[i]);
+            if (table.Rows.Count == 1) table.Rows.Add(EmptyTableRow(table.ColumnCount));
+            string formatted = FormatMarkdownTable(table.Rows, table.Alignments);
+            int caretLineOffset = Math.Min(table.Rows.Count, indexes[0] + 1);
+            ReplaceCurrentTable(table, formatted, caretLineOffset, 0);
+        }
+
+        private void DeletePreviewTableColumns(int id, string value, string source)
+        {
+            MarkdownTableRange table;
+            if (!TryGetPreviewTable(id, source, out table)) return;
+            var indexes = ParseTableIndexList(value, 0, table.ColumnCount);
+            if (indexes.Count == 0) return;
+            RecordEditorUndoSnapshot();
+            for (int r = 0; r < table.Rows.Count; r++)
+            {
+                var cells = new List<string>(table.Rows[r]);
+                while (cells.Count < table.ColumnCount) cells.Add(string.Empty);
+                for (int i = indexes.Count - 1; i >= 0; i--) cells.RemoveAt(indexes[i]);
+                if (cells.Count == 0) cells.Add(r == 0 ? "列 1" : string.Empty);
+                table.Rows[r] = cells.ToArray();
+            }
+            var aligns = new List<string>(NormalizeTableAlignments(table.Alignments, table.ColumnCount));
+            for (int i = indexes.Count - 1; i >= 0; i--) aligns.RemoveAt(indexes[i]);
+            if (aligns.Count == 0) aligns.Add(string.Empty);
+            table.Alignments = aligns.ToArray();
+            table.ColumnCount = Math.Max(1, table.ColumnCount - indexes.Count);
+            string formatted = FormatMarkdownTable(table.Rows, table.Alignments);
+            int caretColumn = Math.Min(Math.Max(0, table.ColumnCount - 1), indexes[0]);
+            ReplaceCurrentTable(table, formatted, 0, caretColumn);
+        }
+
+        private bool TryGetPreviewTable(int id, out MarkdownTableRange table)
+        {
+            return TryGetPreviewTable(id, null, out table);
+        }
+
+        private bool TryGetPreviewTable(int id, string expectedSource, out MarkdownTableRange table)
+        {
+            table = null;
+            if (editor == null) return false;
+            string normalizedExpected = NormalizeMarkdownNewlines(expectedSource ?? string.Empty).Trim();
+            MarkdownEditBlock block = FindPreviewBlockById(id);
+            if (IsPreviewTableBlock(block) && (normalizedExpected.Length == 0 || PreviewBlockSourceMatches(block, normalizedExpected)))
+            {
+                return TryBuildPreviewTable(block, out table);
+            }
+
+            if (normalizedExpected.Length > 0)
+            {
+                for (int i = 0; i < previewBlocks.Count; i++)
+                {
+                    MarkdownEditBlock candidate = previewBlocks[i];
+                    if (!IsPreviewTableBlock(candidate) || !PreviewBlockSourceMatches(candidate, normalizedExpected)) continue;
+                    return TryBuildPreviewTable(candidate, out table);
+                }
+            }
+            return false;
+        }
+
+        private MarkdownEditBlock FindPreviewBlockById(int id)
+        {
+            for (int i = 0; i < previewBlocks.Count; i++)
+            {
+                if (previewBlocks[i].Id == id) return previewBlocks[i];
+            }
+            return null;
+        }
+
+        private bool PreviewBlockSourceMatches(MarkdownEditBlock block, string normalizedExpected)
+        {
+            if (block == null) return false;
+            string blockSource = NormalizeMarkdownNewlines(block.Source ?? string.Empty).Trim();
+            return string.Equals(blockSource, normalizedExpected, StringComparison.Ordinal);
+        }
+
+        private bool IsPreviewTableBlock(MarkdownEditBlock block)
+        {
+            return block != null && string.Equals(block.Kind, "table", StringComparison.Ordinal);
+        }
+
+        private bool TryBuildPreviewTable(MarkdownEditBlock block, out MarkdownTableRange table)
+        {
+            table = null;
+            if (block == null || editor == null) return false;
+            string[] lines = editor.Lines;
+            if (block.StartLine < 0 || block.StartLine + 1 >= lines.Length) return false;
+            if (!IsPotentialTableRow(lines[block.StartLine]) || !IsTableSeparatorLine(lines[block.StartLine + 1])) return false;
+            int endLine = block.StartLine + 1;
+            while (endLine + 1 < lines.Length && IsPotentialTableRow(lines[endLine + 1])) endLine++;
+            table = BuildTableRange(lines, block.StartLine, endLine);
+            return table != null;
+        }
+
+        private void DeletePreviewBlankBlock(int id, string source, bool rerender)
+        {
+            if (NormalizeMarkdownNewlines(source ?? string.Empty).Length > 0) return;
+            MarkdownEditBlock block = null;
+            for (int i = 0; i < previewBlocks.Count; i++)
+            {
+                if (previewBlocks[i].Id == id) { block = previewBlocks[i]; break; }
+            }
+            if (block == null) return;
+
+            var lines = new List<string>(editor.Lines);
+            if (editor.TextLength == 0 && lines.Count == 1 && lines[0].Length == 0) lines.Clear();
+            if (block.StartLine < 0 || block.StartLine >= lines.Count) return;
+            int removeCount = Math.Max(0, Math.Min(lines.Count - block.StartLine, block.EndLine - block.StartLine + 1));
+            if (removeCount <= 0) return;
+            lines.RemoveRange(block.StartLine, removeCount);
+
+            formattingEditor = true;
+            try
+            {
+                if (lines.Count == 0) editor.Clear();
+                else editor.Lines = lines.ToArray();
+            }
+            finally
+            {
+                formattingEditor = false;
+            }
+
+            dirty = true;
+            UpdateActiveDocumentState();
+            if (rerender)
+            {
+                StartBackgroundAutoSaveCurrentFile();
+                RenderAllNow();
+                ApplyEditorHighlighting();
+            }
+            else
+            {
+                QueueAutoSave();
+                QueueOutlineRefresh();
+            }
+            UpdateStatus();
         }
 
         private void ReplacePreviewBlockSource(int id, string source, bool rerender)
@@ -1447,7 +2894,7 @@ namespace MDreader
             UpdateActiveDocumentState();
             if (rerender)
             {
-                TryAutoSaveCurrentFile();
+                StartBackgroundAutoSaveCurrentFile();
                 RenderAllNow();
                 ApplyEditorHighlighting();
             }
@@ -1461,7 +2908,7 @@ namespace MDreader
 
         private void QueueAutoSave()
         {
-            if (autoSaveTimer == null) { TryAutoSaveCurrentFile(); return; }
+            if (autoSaveTimer == null) { StartBackgroundAutoSaveCurrentFile(); return; }
             autoSaveTimer.Stop();
             autoSaveTimer.Start();
         }
@@ -1478,8 +2925,9 @@ namespace MDreader
             if (autoSaveTimer != null && autoSaveTimer.Enabled)
             {
                 autoSaveTimer.Stop();
-                TryAutoSaveCurrentFile();
             }
+            CancelBackgroundAutoSave();
+            if (dirty && editor != null && string.IsNullOrWhiteSpace(currentFile)) SaveDraftForActiveDocument();
             if (outlineRefreshTimer != null && outlineRefreshTimer.Enabled)
             {
                 outlineRefreshTimer.Stop();
@@ -1490,38 +2938,186 @@ namespace MDreader
 
         private bool TryAutoSaveCurrentFile()
         {
-            if (string.IsNullOrWhiteSpace(currentFile)) return false;
+            if (editor == null) return false;
+            if (!string.IsNullOrWhiteSpace(currentFile)) return false;
+            return SaveDraftForActiveDocument();
+        }
+
+        private async void StartBackgroundAutoSaveCurrentFile()
+        {
+            CancelBackgroundAutoSave();
+            AutoSaveSnapshot snapshot = CreateAutoSaveSnapshot();
+            if (snapshot == null) return;
+
+            int saveVersion = ++autoSaveVersion;
+            var cancellation = new System.Threading.CancellationTokenSource();
+            autoSaveCancellation = cancellation;
+            bool saved = false;
             try
             {
-                File.WriteAllText(currentFile, editor.Text, new UTF8Encoding(false));
-                dirty = false;
-                UpdateActiveDocumentState();
-                return true;
+                saved = await Task.Factory.StartNew(delegate
+                {
+                    return WriteAutoSaveSnapshot(snapshot, saveVersion, cancellation.Token);
+                }, cancellation.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch
             {
-                dirty = true;
-                return false;
+                saved = false;
             }
+
+            if (saveVersion != autoSaveVersion || cancellation.IsCancellationRequested) return;
+            if (autoSaveCancellation == cancellation) autoSaveCancellation = null;
+            if (!saved)
+            {
+                MarkAutoSaveFailed(snapshot);
+                return;
+            }
+            ApplyAutoSaveSnapshotSuccess(snapshot);
         }
+
+        private AutoSaveSnapshot CreateAutoSaveSnapshot()
+        {
+            if (activeDocument == null || editor == null) return null;
+            UpdateActiveDocumentState();
+            DocumentState doc = activeDocument;
+            if (doc == null || (!dirty && !doc.Dirty)) return null;
+
+            string text = editor.Text ?? string.Empty;
+            string path = currentFile;
+            if (!string.IsNullOrWhiteSpace(path)) return null;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                DeleteDraftForDocument(doc);
+                return null;
+            }
+            EnsureDraftId(doc);
+            return new AutoSaveSnapshot
+            {
+                Document = doc,
+                DocumentPath = null,
+                TargetPath = GetDraftFilePath(doc.DraftId),
+                Text = text,
+                IsDraft = true
+            };
+        }
+
+        private bool WriteAutoSaveSnapshot(AutoSaveSnapshot snapshot, int saveVersion, System.Threading.CancellationToken cancellationToken)
+        {
+            if (snapshot == null || !snapshot.IsDraft || string.IsNullOrWhiteSpace(snapshot.TargetPath)) return false;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (saveVersion != autoSaveVersion) return false;
+
+            lock (filePersistenceLock)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (saveVersion != autoSaveVersion) return false;
+                string dir = Path.GetDirectoryName(snapshot.TargetPath);
+                if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(snapshot.TargetPath, snapshot.Text ?? string.Empty, new UTF8Encoding(false));
+            }
+            return true;
+        }
+
+        private void ApplyAutoSaveSnapshotSuccess(AutoSaveSnapshot snapshot)
+        {
+            if (snapshot == null) return;
+            if (snapshot.IsDraft)
+            {
+                UpdateStatus();
+                return;
+            }
+
+            DocumentState doc = snapshot.Document;
+            if (doc == null) return;
+            if (!SameFilePath(doc.Path, snapshot.DocumentPath)) return;
+            if (!string.Equals(doc.Text ?? string.Empty, snapshot.Text ?? string.Empty, StringComparison.Ordinal)) return;
+            if (doc == activeDocument)
+            {
+                if (!SameFilePath(currentFile, snapshot.DocumentPath)) return;
+                if (editor == null || !string.Equals(editor.Text ?? string.Empty, snapshot.Text ?? string.Empty, StringComparison.Ordinal)) return;
+                dirty = false;
+                UpdateActiveDocumentState();
+            }
+            else
+            {
+                doc.Dirty = false;
+                UpdateDocumentTabTitle(doc);
+            }
+            UpdateStatus();
+        }
+
+        private void MarkAutoSaveFailed(AutoSaveSnapshot snapshot)
+        {
+            if (snapshot == null || snapshot.IsDraft) return;
+            DocumentState doc = snapshot.Document;
+            if (doc == null) return;
+            if (!SameFilePath(doc.Path, snapshot.DocumentPath)) return;
+            if (doc == activeDocument)
+            {
+                if (!SameFilePath(currentFile, snapshot.DocumentPath)) return;
+                dirty = true;
+                UpdateActiveDocumentState();
+            }
+            else if (string.Equals(doc.Text ?? string.Empty, snapshot.Text ?? string.Empty, StringComparison.Ordinal))
+            {
+                doc.Dirty = true;
+                UpdateDocumentTabTitle(doc);
+            }
+            UpdateStatus();
+        }
+
+        private void CancelBackgroundAutoSave()
+        {
+            autoSaveVersion++;
+            if (autoSaveCancellation == null) return;
+            try { autoSaveCancellation.Cancel(); }
+            catch { }
+            autoSaveCancellation = null;
+        }
+
+        private static bool SameFilePath(string left, string right)
+        {
+            if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right)) return string.IsNullOrWhiteSpace(left) && string.IsNullOrWhiteSpace(right);
+            try { return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase); }
+            catch { return string.Equals(left, right, StringComparison.OrdinalIgnoreCase); }
+        }
+        private string BuildMathJaxScript()
+        {
+            return "<script>" +
+                "window.MathJax={" +
+                "tex:{inlineMath:[[\"\\\\(\",\"\\\\)\"],[\"$\",\"$\"]],displayMath:[[\"\\\\[\",\"\\\\]\"],[\"$$\",\"$$\"]],processEscapes:true}," +
+                "options:{skipHtmlTags:[\"script\",\"noscript\",\"style\",\"textarea\",\"pre\",\"code\"]}," +
+                "chtml:{scale:1,matchFontHeight:false}" +
+                "};" +
+                "</script>" +
+                "<script async src=\"https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js\"></script>";
+        }
+
         private string BuildMermaidScript()
         {
             string theme = darkMode ? "dark" : "default";
             return "<script src=\"https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js\"></script>" +
                 "<script>document.addEventListener('DOMContentLoaded',function(){if(window.mermaid){mermaid.initialize({startOnLoad:true,theme:'" + theme + "',securityLevel:'loose'});}});</script>";
         }
+
         private string BuildCodeCopyScript()
         {
-            return "<script>(function(){" +
-                "function setState(btn,ok){btn.classList.remove('copied','failed');btn.classList.add(ok?'copied':'failed');btn.setAttribute('aria-label',ok?'已复制':'复制失败');btn.setAttribute('title',ok?'已复制':'复制失败');setTimeout(function(){btn.classList.remove('copied','failed');btn.setAttribute('aria-label','复制代码');btn.setAttribute('title','复制代码');},1200);}" +
-                "function fallback(text){var ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.left='-9999px';ta.style.top='0';document.body.appendChild(ta);ta.focus();ta.select();var ok=false;try{ok=document.execCommand('copy');}catch(e){ok=false;}document.body.removeChild(ta);return ok;}" +
-                "function copyText(text,done){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(function(){done(true);},function(){done(fallback(text));});return;}done(fallback(text));}" +
-                "document.addEventListener('click',function(e){var target=e.target;if(!target||!target.closest)return;var btn=target.closest('.copy-code');if(!btn)return;e.preventDefault();if(e.stopImmediatePropagation)e.stopImmediatePropagation();else e.stopPropagation();var block=btn.closest('.code-block');var code=block?block.querySelector('pre code'):null;copyText(code?code.textContent:'',function(ok){setState(btn,ok);});},true);" +
-                "})();</script>";
+            return "<script>" + LoadPreviewResource("copy-code.js") + "</script>";
         }
-        private string BuildInteractivePreviewDocument(string markdown)
+
+        private string BuildPreviewScript()
+        {
+            return "<script>" + LoadPreviewResource("preview.js") + "</script>";
+        }
+
+        private string BuildPreviewStyleBlock()
         {
             string bg = darkMode ? "#0d1117" : "#eef2f6";
+            string panel = darkMode ? "#141b24" : "#ffffff";
             string text = darkMode ? "#d8dee9" : "#17202b";
             string muted = darkMode ? "#9aa7b8" : "#536274";
             string line = darkMode ? "#273241" : "#d7e0ea";
@@ -1534,7 +3130,8 @@ namespace MDreader
             string codeShadow = darkMode ? "none" : "0 8px 18px rgba(31,42,55,.06)";
             string codeInk = darkMode ? "#d4dce8" : "#24292f";
             string inlineCodeInk = darkMode ? "#d7e2ef" : "#17202b";
-            string codeChromeText = darkMode ? "#aebacd" : "#57606a";            string hlKeyword = darkMode ? "#c586c0" : "#0000ff";
+            string codeChromeText = darkMode ? "#aebacd" : "#57606a";
+            string hlKeyword = darkMode ? "#c586c0" : "#0000ff";
             string hlString = darkMode ? "#ce9178" : "#a31515";
             string hlComment = darkMode ? "#6a9955" : "#008000";
             string hlNumber = darkMode ? "#b5cea8" : "#098658";
@@ -1543,13 +3140,107 @@ namespace MDreader
             string hlDecorator = darkMode ? "#d7ba7d" : "#af00db";
             string accent = darkMode ? "#8cc7ff" : "#0f766e";
             string hover = darkMode ? "rgba(148,163,184,.055)" : "rgba(15,118,110,.07)";
-            string active = darkMode ? "rgba(148,163,184,.10)" : "rgba(226,232,240,.88)";
             string editorSelection = darkMode ? "rgba(140,199,255,.24)" : "rgba(15,118,110,.18)";
             string markBg = darkMode ? "#463918" : "#fef3c7";
             string markText = darkMode ? "#f6e6a8" : "#1f2937";
             string searchHitBg = darkMode ? "#624415" : "#fde68a";
             string searchHitText = darkMode ? "#ffe7a3" : "#111827";
-            string searchHitActiveBg = darkMode ? "#b36a18" : "#f97316";            string baseHref = GetBaseHref();
+            string searchHitActiveBg = darkMode ? "#b36a18" : "#f97316";
+            string shadow = darkMode ? "none" : "0 8px 22px rgba(31,42,55,.07)";
+
+            var css = new StringBuilder();
+            css.Append("<style>:root{");
+            AppendCssVariable(css, "bg", bg);
+            AppendCssVariable(css, "panel", panel);
+            AppendCssVariable(css, "text", text);
+            AppendCssVariable(css, "muted", muted);
+            AppendCssVariable(css, "line", line);
+            AppendCssVariable(css, "code", code);
+            AppendCssVariable(css, "code-block", codeBlock);
+            AppendCssVariable(css, "code-toolbar", codeToolbar);
+            AppendCssVariable(css, "code-inline", codeInline);
+            AppendCssVariable(css, "code-button", codeButton);
+            AppendCssVariable(css, "code-button-hover", codeButtonHover);
+            AppendCssVariable(css, "code-shadow", codeShadow);
+            AppendCssVariable(css, "code-ink", codeInk);
+            AppendCssVariable(css, "inline-code-ink", inlineCodeInk);
+            AppendCssVariable(css, "code-chrome-text", codeChromeText);
+            AppendCssVariable(css, "hl-keyword", hlKeyword);
+            AppendCssVariable(css, "hl-string", hlString);
+            AppendCssVariable(css, "hl-comment", hlComment);
+            AppendCssVariable(css, "hl-number", hlNumber);
+            AppendCssVariable(css, "hl-function", hlFunction);
+            AppendCssVariable(css, "hl-class", hlClass);
+            AppendCssVariable(css, "hl-decorator", hlDecorator);
+            AppendCssVariable(css, "accent", accent);
+            AppendCssVariable(css, "hover", hover);
+            AppendCssVariable(css, "editor-selection", editorSelection);
+            AppendCssVariable(css, "mark-bg", markBg);
+            AppendCssVariable(css, "mark-text", markText);
+            AppendCssVariable(css, "search-hit-bg", searchHitBg);
+            AppendCssVariable(css, "search-hit-text", searchHitText);
+            AppendCssVariable(css, "search-hit-active-bg", searchHitActiveBg);
+            AppendCssVariable(css, "shadow", shadow);
+            AppendCssVariable(css, "color-scheme", darkMode ? "dark" : "light");
+            AppendCssVariable(css, "font-body", CssSize(18f));
+            AppendCssVariable(css, "line-body", CssSize(32f));
+            AppendCssVariable(css, "font-h1", CssSize(31f));
+            AppendCssVariable(css, "font-h2", CssSize(24f));
+            AppendCssVariable(css, "font-h3", CssSize(20f));
+            AppendCssVariable(css, "font-h4", CssSize(18f));
+            AppendCssVariable(css, "font-code", CssSize(15f));
+            AppendCssVariable(css, "font-table", CssSize(16f));
+            AppendCssVariable(css, "font-small", CssSize(14f));
+            AppendCssVariable(css, "font-block-editor", CssSize(16f));
+            css.Append("}");
+            css.Append(LoadPreviewResource("preview.css"));
+            css.Append("</style>");
+            return css.ToString();
+        }
+
+        private void AppendCssVariable(StringBuilder css, string name, string value)
+        {
+            css.Append("--").Append(name).Append(":").Append(value).Append(";");
+        }
+
+        private string BuildPreviewConfigScript(string sources, bool autoScrollSearchHit, string previewScrollKey, int pendingEditBlockId, int pendingEditStartLine)
+        {
+            var config = new StringBuilder();
+            config.Append("<script>window.MDreaderPreviewConfig={");
+            config.Append("mdSources:").Append(sources).Append(",");
+            config.Append("searchTerm:").Append(JavaScriptString(activeSearchQuery)).Append(",");
+            config.Append("searchMatchCase:").Append(activeSearchOptions.MatchCase ? "true" : "false").Append(",");
+            config.Append("searchWholeWord:").Append(activeSearchOptions.WholeWord ? "true" : "false").Append(",");
+            config.Append("searchUseRegex:").Append(activeSearchOptions.UseRegex ? "true" : "false").Append(",");
+            config.Append("activeSearchHit:").Append(activeSearchHitIndex.ToString(CultureInfo.InvariantCulture)).Append(",");
+            config.Append("autoScrollSearchHit:").Append(autoScrollSearchHit ? "true" : "false").Append(",");
+            config.Append("previewScrollKey:").Append(JavaScriptString(previewScrollKey)).Append(",");
+            config.Append("autoPairing:").Append(autoPairing ? "true" : "false").Append(",");
+            config.Append("pendingEditBlockId:").Append(pendingEditBlockId.ToString(CultureInfo.InvariantCulture)).Append(",");
+            config.Append("pendingEditStartLine:").Append(pendingEditStartLine.ToString(CultureInfo.InvariantCulture));
+            config.Append("};</script>");
+            return config.ToString();
+        }
+
+        private string LoadPreviewResource(string fileName)
+        {
+            string resourceName = "MDreader.Resources." + fileName;
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            using (Stream stream = assembly.GetManifestResourceStream(resourceName))
+            {
+                if (stream != null)
+                {
+                    using (var reader = new StreamReader(stream, Encoding.UTF8)) return reader.ReadToEnd();
+                }
+            }
+
+            string filePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources", fileName);
+            if (File.Exists(filePath)) return File.ReadAllText(filePath, Encoding.UTF8);
+            return string.Empty;
+        }
+        private string BuildInteractivePreviewDocument(string markdown)
+        {
+            string baseHref = GetBaseHref();
             string baseTag = string.IsNullOrEmpty(baseHref) ? string.Empty : "<base href=\"" + HtmlAttribute(baseHref) + "\">";
             string previewScrollKey = GetPreviewScrollKey();
             bool autoScrollSearchHit = scrollToSearchHitOnRender && activeSearchHitIndex >= 0;
@@ -1558,15 +3249,6 @@ namespace MDreader
             pendingPreviewEditBlockId = -1;
             pendingPreviewEditStartLine = -1;
             scrollToSearchHitOnRender = false;
-            string mathJax =
-                "<script>" +
-                "window.MathJax={" +
-                "tex:{inlineMath:[[\"\\\\(\",\"\\\\)\"],[\"$\",\"$\"]],displayMath:[[\"\\\\[\",\"\\\\]\"],[\"$$\",\"$$\"]],processEscapes:true}," +
-                "options:{skipHtmlTags:[\"script\",\"noscript\",\"style\",\"textarea\",\"pre\",\"code\"]}," +
-                "chtml:{scale:1,matchFontHeight:false}" +
-                "};" +
-                "</script>" +
-                "<script async src=\"https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js\"></script>";
 
             var blocks = BuildMarkdownEditBlocks(markdown);
             previewBlocks.Clear();
@@ -1595,90 +3277,11 @@ namespace MDreader
                 previewBlocks.Add(new MarkdownEditBlock { Id = 0, StartLine = 0, EndLine = 0, Source = string.Empty, Kind = "blank" });
             }
 
-            var script = new StringBuilder();
-            script.Append("<script>");
-            script.Append("const mdSources=").Append(sources.ToString()).Append(";");
-            script.Append("const searchTerm=").Append(JavaScriptString(activeSearchQuery)).Append(";");
-            script.Append("const activeSearchHit=").Append(activeSearchHitIndex.ToString(CultureInfo.InvariantCulture)).Append(";");
-            script.Append("const autoScrollSearchHit=").Append(autoScrollSearchHit ? "true" : "false").Append(";");
-            script.Append("const previewScrollKey=").Append(JavaScriptString(previewScrollKey)).Append(";");
-            script.Append("const autoPairing=").Append(autoPairing ? "true" : "false").Append(";");
-            script.Append("const pendingEditBlockId=").Append(pendingEditBlockId.ToString(CultureInfo.InvariantCulture)).Append(";");
-            script.Append("const pendingEditStartLine=").Append(pendingEditStartLine.ToString(CultureInfo.InvariantCulture)).Append(";");
-            script.Append(@"let activeUnit=null;let autosyncTimer=null;let finishing=false;let pendingSwitchUnit=null;let restoreScrollUntil=Date.now()+2200;let suppressScrollMark=false;let userMovedScroll=false;");
-            script.Append(@"function esc(s){return String(s||'').replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});}");
-            script.Append(@"function unitSource(unit){const id=unit?unit.getAttribute('data-block-id'):'';return mdSources[id]||'';}");
-            script.Append(@"function sourceSignature(unit){const value=unitSource(unit).replace(/\s+/g,' ').trim();return value.length?value.slice(0,180):'';}");
-            script.Append(@"function getScrollState(){const units=[...document.querySelectorAll('.md-edit-unit')];let anchor=null;for(const u of units){const r=u.getBoundingClientRect();if(r.bottom>=0&&r.top<=window.innerHeight){anchor=u;break;}}if(!anchor&&units.length)anchor=units[0];const top=anchor?anchor.getBoundingClientRect().top:0;return {x:Math.max(0,window.scrollX||0),y:Math.max(0,window.scrollY||0),id:anchor?anchor.getAttribute('data-block-id'):'',line:anchor?anchor.getAttribute('data-start-line'):'',top:top,kind:anchor?anchor.getAttribute('data-kind'):'',source:anchor?sourceSignature(anchor):''};}");
-            script.Append(@"function writeScrollState(key,state){if(!key||!window.sessionStorage)return;try{sessionStorage.setItem(key,JSON.stringify(state));}catch(e){}}");
-            script.Append(@"function saveScrollState(extraKey){const state=getScrollState();writeScrollState(previewScrollKey,state);if(extraKey&&extraKey!==previewScrollKey)writeScrollState(extraKey,state);return true;}window.MDreaderSaveScrollState=saveScrollState;");
-            script.Append(@"function findUnitByAttr(name,value){const units=document.querySelectorAll('.md-edit-unit');const expected=String(value);for(const u of units){if(u.getAttribute(name)===expected)return u;}return null;}");
-            script.Append(@"function findUnitBySource(state){if(!state||!state.source)return null;const units=document.querySelectorAll('.md-edit-unit');for(const u of units){if(state.kind&&u.getAttribute('data-kind')!==state.kind)continue;if(sourceSignature(u)===state.source)return u;}return null;}");
-            script.Append(@"function findUnitNearLine(value){const line=Number(value);if(!Number.isFinite(line))return null;let best=null;let bestDistance=Number.MAX_VALUE;const units=document.querySelectorAll('.md-edit-unit');for(const u of units){const start=Number(u.getAttribute('data-start-line'));if(!Number.isFinite(start))continue;const distance=Math.abs(start-line);if(distance<bestDistance){best=u;bestDistance=distance;}}return best;}");
-            script.Append(@"function unitStartLine(unit){return unit?(unit.getAttribute('data-start-line')||'-1'):'-1';}function switchCommandFor(unit){return 'switch:'+(unit?(unit.getAttribute('data-block-id')||'-1'):'-1')+':'+unitStartLine(unit);}function rememberSwitchTargetFromEvent(e){const target=e.target;if(!target||!target.closest)return;if(target.closest('textarea,.copy-code,.image-lightbox')||target.tagName==='IMG')return;const unit=target.closest('.md-edit-unit');if(unit&&activeUnit&&activeUnit!==unit)pendingSwitchUnit=unit;}");
-            script.Append(@"function programmaticScrollTo(x,y){suppressScrollMark=true;window.scrollTo(Math.max(0,Number(x)||0),Math.max(0,Number(y)||0));setTimeout(function(){suppressScrollMark=false;},0);}");
-            script.Append(@"function restoreScrollState(){if(autoScrollSearchHit||!previewScrollKey||!window.sessionStorage)return false;let state=null;try{state=JSON.parse(sessionStorage.getItem(previewScrollKey)||'null');}catch(e){state=null;}if(!state)return false;let target=null;if(state.line!==undefined&&state.line!==null&&state.line!=='')target=findUnitByAttr('data-start-line',state.line);if(target&&state.source&&sourceSignature(target)!==state.source)target=null;if(!target)target=findUnitBySource(state);if(!target&&state.id!==undefined&&state.id!==null&&state.id!==''){target=findUnitByAttr('data-block-id',state.id);if(target&&state.source&&sourceSignature(target)!==state.source)target=null;}if(!target)target=findUnitNearLine(state.line);if(target){const currentTop=target.getBoundingClientRect().top;const targetTop=Number(state.top)||0;programmaticScrollTo(state.x,Math.max(0,window.scrollY+currentTop-targetTop));return true;}if(Number.isFinite(Number(state.y))){programmaticScrollTo(state.x,Number(state.y));return true;}return false;}");
-            script.Append(@"let scrollSaveTimer=null;function scheduleScrollStateSave(){if(scrollSaveTimer)return;scrollSaveTimer=setTimeout(function(){scrollSaveTimer=null;saveScrollState();},120);}");
-            script.Append(@"function markUserScroll(){if(!suppressScrollMark)userMovedScroll=true;}");
-            script.Append(@"function scheduleRestoreScroll(){if(userMovedScroll||Date.now()>restoreScrollUntil)return;requestAnimationFrame(function(){restoreScrollState();});}");
-            script.Append(@"function saveAfterProgrammaticScroll(){setTimeout(saveScrollState,80);setTimeout(saveScrollState,260);setTimeout(saveScrollState,620);}");
-            script.Append(@"function send(kind,id,value){saveScrollState();if(window.chrome&&chrome.webview){chrome.webview.postMessage(kind+'|'+id+'|'+encodeURIComponent(value||''));}}");
-            script.Append(@"function fit(ta){ta.style.height='auto';ta.style.height=Math.max(28,ta.scrollHeight+2)+'px';}");
-            script.Append(@"function queueSync(id,ta){clearTimeout(autosyncTimer);autosyncTimer=setTimeout(function(){send('autosync',id,ta.value);},240);}");
-            script.Append(@"function finishUnit(id,ta,kind){if(finishing)return;finishing=true;clearTimeout(autosyncTimer);send(kind||'finish',id,ta.value);}");
-            script.Append(@"function keepUnitPosition(unit,beforeTop){if(!unit)return;const afterTop=unit.getBoundingClientRect().top;programmaticScrollTo(window.scrollX,window.scrollY+afterTop-beforeTop);}");
-            script.Append(@"function sourceClass(unit){const kind=unit.getAttribute('data-kind')||'paragraph';return 'md-line-editor md-source-'+kind;}");
-            script.Append(@"function insertText(ta,value,caretOffset){const start=ta.selectionStart;const end=ta.selectionEnd;ta.value=ta.value.slice(0,start)+value+ta.value.slice(end);const pos=start+(caretOffset==null?value.length:caretOffset);ta.setSelectionRange(pos,pos);fit(ta);queueSync(ta.getAttribute('data-block-id'),ta);}");
-            script.Append(@"function openUnit(unit){if(activeUnit&&activeUnit!==unit){const current=activeUnit.querySelector('textarea');if(current){pendingSwitchUnit=unit;finishUnit(activeUnit.getAttribute('data-block-id'),current,switchCommandFor(unit));return;}}if(unit.classList.contains('editing'))return;saveScrollState();const rect=unit.getBoundingClientRect();const beforeTop=rect.top;const beforeHeight=Math.ceil(rect.height);const id=unit.getAttribute('data-block-id');const src=mdSources[id]||'';activeUnit=unit;unit.classList.add('editing');if(beforeHeight>0){unit.style.minHeight=beforeHeight+'px';unit.setAttribute('data-edit-min-height',String(beforeHeight));}unit.textContent='';const ta=document.createElement('textarea');ta.className=sourceClass(unit);ta.setAttribute('data-block-id',id);ta.setAttribute('spellcheck','false');ta.setAttribute('autocomplete','off');ta.setAttribute('rows','1');ta.value=src;unit.appendChild(ta);fit(ta);try{ta.focus({preventScroll:true});}catch(e){ta.focus();}ta.setSelectionRange(ta.value.length,ta.value.length);keepUnitPosition(unit,beforeTop);requestAnimationFrame(function(){keepUnitPosition(unit,beforeTop);});setTimeout(function(){keepUnitPosition(unit,beforeTop);saveScrollState();},30);ta.addEventListener('input',function(){mdSources[id]=ta.value;fit(ta);if(ta.value.indexOf(String.fromCharCode(10))>=0){finishUnit(id,ta,'finish');return;}queueSync(id,ta);});ta.addEventListener('blur',function(){setTimeout(function(){if(activeUnit===unit&&!finishing){const next=pendingSwitchUnit;pendingSwitchUnit=null;finishUnit(id,ta,next?switchCommandFor(next):'finish');}},20);});ta.addEventListener('keydown',function(e){if((e.ctrlKey||e.metaKey)&&String(e.key).toLowerCase()==='s'){e.preventDefault();finishUnit(id,ta,'save');return;}if(e.key==='Escape'||(e.ctrlKey&&e.key==='Enter')){e.preventDefault();finishUnit(id,ta,'finish');return;}if(e.key==='Tab'){e.preventDefault();insertText(ta,'    ');return;}if(e.key==='Enter'){setTimeout(function(){finishUnit(id,ta,'finish');},0);return;}if(!autoPairing||e.ctrlKey||e.altKey||e.metaKey||e.key.length!==1)return;const pairs={'(':')','[':']','{':'}','`':'`','$':'$'};pairs[String.fromCharCode(34)]=String.fromCharCode(34);pairs[String.fromCharCode(39)]=String.fromCharCode(39);const close=pairs[e.key];if(close){e.preventDefault();const start=ta.selectionStart;const end=ta.selectionEnd;const selected=ta.value.slice(start,end);ta.value=ta.value.slice(0,start)+e.key+selected+close+ta.value.slice(end);const pos=start+1+selected.length;ta.setSelectionRange(pos,pos);mdSources[id]=ta.value;fit(ta);queueSync(id,ta);return;}const closers=')]}'+String.fromCharCode(34)+String.fromCharCode(39)+'`$';if(closers.indexOf(e.key)>=0&&ta.selectionStart===ta.selectionEnd&&ta.value.charAt(ta.selectionStart)===e.key){e.preventDefault();ta.setSelectionRange(ta.selectionStart+1,ta.selectionStart+1);}});}");
-            script.Append(@"function closeLightbox(){const old=document.querySelector('.image-lightbox');if(old&&old.parentNode)old.parentNode.removeChild(old);}");
-            script.Append(@"function openImageLightbox(img){closeLightbox();const box=document.createElement('div');box.className='image-lightbox';const clone=document.createElement('img');clone.src=img.currentSrc||img.src;clone.alt=img.alt||'';box.appendChild(clone);box.addEventListener('click',closeLightbox);document.body.appendChild(box);}");
-            script.Append(@"document.addEventListener('keydown',function(e){if(e.key==='Escape')closeLightbox();});");
-            script.Append(@"document.addEventListener('error',function(e){const img=e.target;if(!img||img.tagName!=='IMG'||img.classList.contains('missing-image'))return;img.classList.add('missing-image');const note=document.createElement('span');note.className='missing-image-note';note.textContent='图片无法加载：'+(img.getAttribute('src')||'');img.insertAdjacentElement('afterend',note);img.style.display='none';scheduleRestoreScroll();},true);");
-            script.Append(@"document.addEventListener('pointerdown',rememberSwitchTargetFromEvent,true);document.addEventListener('mousedown',rememberSwitchTargetFromEvent,true);document.addEventListener('click',function(e){if(e.target.closest('textarea'))return;if(e.target.tagName==='IMG'){e.preventDefault();e.stopPropagation();openImageLightbox(e.target);return;}const unit=e.target.closest('.md-edit-unit');if(unit){e.preventDefault();openUnit(unit);}});");
-            script.Append(@"window.scrollToMarkdownLine=function(line){const units=[...document.querySelectorAll('.md-edit-unit')];let target=null;for(const u of units){if(parseInt(u.getAttribute('data-start-line'),10)<=line)target=u;}if(target){target.scrollIntoView({behavior:'smooth',block:'center'});target.classList.add('jump-flash');setTimeout(()=>target.classList.remove('jump-flash'),900);saveAfterProgrammaticScroll();}};");
-            script.Append(@"function highlightSearch(){if(!searchTerm)return;const root=document.querySelector('.page');if(!root)return;const lower=searchTerm.toLowerCase();const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{acceptNode:function(n){if(!n.nodeValue||n.nodeValue.toLowerCase().indexOf(lower)<0)return NodeFilter.FILTER_REJECT;const p=n.parentElement;if(!p||p.closest('script,style,textarea,pre,code,.mermaid'))return NodeFilter.FILTER_REJECT;return NodeFilter.FILTER_ACCEPT;}});const nodes=[];let node;while(node=walker.nextNode())nodes.push(node);let hit=0;for(const n of nodes){const value=n.nodeValue;const lowerValue=value.toLowerCase();const frag=document.createDocumentFragment();let pos=0;while(true){const at=lowerValue.indexOf(lower,pos);if(at<0)break;if(at>pos)frag.appendChild(document.createTextNode(value.slice(pos,at)));const mark=document.createElement('mark');mark.className='search-hit'+(hit===activeSearchHit?' search-hit-active':'');mark.setAttribute('data-hit-index',hit);mark.textContent=value.slice(at,at+searchTerm.length);frag.appendChild(mark);pos=at+searchTerm.length;hit++;}if(pos<value.length)frag.appendChild(document.createTextNode(value.slice(pos)));n.parentNode.replaceChild(frag,n);}if(autoScrollSearchHit){const active=document.querySelector('.search-hit-active')||document.querySelector('.search-hit');if(active){active.scrollIntoView({behavior:'smooth',block:'center'});saveAfterProgrammaticScroll();}}else scheduleRestoreScroll();}");
-            script.Append(@"window.scrollToSearchHit=function(i){const prev=document.querySelector('.search-hit-active');if(prev)prev.classList.remove('search-hit-active');const hit=document.querySelector('.search-hit[data-hit-index='+i+']');if(hit){hit.classList.add('search-hit-active');hit.scrollIntoView({behavior:'smooth',block:'center'});saveAfterProgrammaticScroll();}};");
-            script.Append(@"function openPendingEditUnit(){if(pendingEditBlockId<0&&pendingEditStartLine<0)return;let unit=null;if(pendingEditBlockId>=0)unit=findUnitByAttr('data-block-id',pendingEditBlockId);if(unit&&pendingEditStartLine>=0&&unit.getAttribute('data-start-line')!==String(pendingEditStartLine))unit=null;if(!unit&&pendingEditStartLine>=0)unit=findUnitByAttr('data-start-line',pendingEditStartLine);if(!unit&&pendingEditStartLine>=0)unit=findUnitNearLine(pendingEditStartLine);if(unit){userMovedScroll=false;openUnit(unit);}}requestAnimationFrame(openPendingEditUnit);setTimeout(openPendingEditUnit,30);setTimeout(openPendingEditUnit,120);");
-            script.Append(@"setTimeout(function(){highlightSearch();scheduleRestoreScroll();},60);window.addEventListener('scroll',function(){if(!suppressScrollMark)scheduleScrollStateSave();},{passive:true});window.addEventListener('wheel',markUserScroll,{passive:true});window.addEventListener('touchstart',markUserScroll,{passive:true});window.addEventListener('keydown',function(e){const active=document.activeElement;if(active&&active.tagName==='TEXTAREA')return;const keys='PageDown PageUp End Home ArrowDown ArrowUp Space';if(keys.indexOf(e.key)>=0)markUserScroll();},true);window.addEventListener('beforeunload',saveScrollState);window.addEventListener('load',function(){scheduleRestoreScroll();setTimeout(scheduleRestoreScroll,320);setTimeout(scheduleRestoreScroll,900);});if(window.ResizeObserver){const ro=new ResizeObserver(function(){scheduleRestoreScroll();});ro.observe(document.body);}restoreScrollState();requestAnimationFrame(restoreScrollState);setTimeout(restoreScrollState,80);setTimeout(restoreScrollState,260);setTimeout(scheduleRestoreScroll,900);");
-            script.Append("</script>");
-
-            return "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">" + baseTag + "<style>" +
-                "html,body{min-height:100%;background:" + bg + ";}html{-ms-text-size-adjust:100%;scrollbar-color:" + line + " " + bg + ";}body{font-family:'Microsoft YaHei','Microsoft YaHei UI','Segoe UI',Arial,sans-serif;font-size:" + CssSize(18f) + ";line-height:1.78;margin:0;color:" + text + ";background:" + bg + ";color-scheme:" + (darkMode ? "dark" : "light") + ";}" +
-                "::-webkit-scrollbar{width:12px;height:12px;}::-webkit-scrollbar-track{background:" + bg + ";}::-webkit-scrollbar-thumb{background:" + line + ";border:3px solid " + bg + ";border-radius:8px;}" +
-                ".page{max-width:980px;margin:0 auto;padding:42px 48px 86px;box-sizing:border-box;}" +
-                ".md-edit-unit{display:block;position:relative;box-sizing:border-box;cursor:text;border-radius:4px;padding:0 6px;margin:2px 0;min-height:24px;}" +
-                ".md-edit-unit:hover{background:" + hover + ";}.md-edit-unit.editing{background:transparent;}.md-edit-unit.jump-flash{background:" + hover + ";}" +
-                ".md-kind-heading1{margin:24px 0 14px;}.md-kind-heading2{margin:18px 0 10px;}.md-kind-heading3,.md-kind-heading4,.md-kind-heading5,.md-kind-heading6{margin:12px 0 6px;}.md-kind-list{margin:4px 0;}.md-kind-quote{margin:4px 0;}.md-kind-table,.md-kind-codeblock,.md-kind-mathblock{margin:12px 0;}.md-kind-rule{margin:24px 0;padding:8px 6px;}.md-kind-blank{height:16px;min-height:16px;}.blank-line{height:16px;color:" + muted + ";}" +
-                ".md-line-editor{display:block;width:100%;border:0;outline:0;resize:none;overflow:hidden;box-sizing:border-box;padding:0;background:transparent;color:" + text + ";caret-color:" + accent + ";font:" + CssSize(18f) + "/1.78 'Microsoft YaHei UI','Microsoft YaHei',Arial,sans-serif;tab-size:4;white-space:pre-wrap;}" +
-                ".md-line-editor::selection{background:" + editorSelection + ";}.md-source-heading1{font:700 " + CssSize(31f) + "/1.36 'Microsoft YaHei UI','Microsoft YaHei',Arial,sans-serif;color:" + accent + ";}.md-source-heading2{font:700 " + CssSize(24f) + "/1.36 'Microsoft YaHei UI','Microsoft YaHei',Arial,sans-serif;color:" + accent + ";}.md-source-heading3,.md-source-heading4,.md-source-heading5,.md-source-heading6{font:700 " + CssSize(20f) + "/1.36 'Microsoft YaHei UI','Microsoft YaHei',Arial,sans-serif;color:" + accent + ";}.md-source-codeblock,.md-source-table,.md-source-mathblock,.md-source-metadata{font:" + CssSize(16f) + "/1.65 Consolas,'Cascadia Mono','Microsoft YaHei UI',monospace;color:" + text + ";}.md-kind-quote.editing{border-left:4px solid " + accent + ";background:" + code + ";padding:10px 15px;border-radius:0 4px 4px 0;}.md-kind-quote.editing .md-line-editor{color:" + muted + ";}.md-kind-codeblock.editing,.md-kind-table.editing,.md-kind-mathblock.editing,.md-kind-metadata.editing{background:" + code + ";border:1px solid " + line + ";border-radius:6px;padding:12px 14px;}" +
-                "h1,h2,h3,h4,h5,h6{font-weight:700;line-height:1.36;margin:0;color:" + text + ";word-break:break-word;}" +
-                "h1{font-size:" + CssSize(31f) + ";padding-bottom:12px;border-bottom:1px solid " + line + ";}h2{font-size:" + CssSize(24f) + ";}h3{font-size:" + CssSize(20f) + ";}h4,h5,h6{font-size:" + CssSize(18f) + ";}" +
-                "p{margin:0;}a{color:" + accent + ";text-decoration:none;}a:hover{text-decoration:underline;}" +
-                "blockquote{border-left:4px solid " + accent + ";color:" + muted + ";background:" + code + ";margin:0;padding:10px 15px;}blockquote p{margin:0;}" +
-                "ul,ol{margin:0 0 0 1.45em;padding:0;}li{margin:0;}" +
-                ".code-block{position:relative;background:" + codeBlock + ";border:1px solid " + line + ";border-radius:8px;margin:0;overflow:hidden;box-shadow:" + codeShadow + ";}" +
-                ".code-block-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;background:" + codeToolbar + ";border-bottom:1px solid " + line + ";padding:7px 10px 7px 13px;}" +
-                ".code-block-title{font:600 12px/1.2 'Segoe UI','Microsoft YaHei UI',Arial,sans-serif;color:" + muted + ";}.code-block-actions{display:flex;align-items:center;gap:8px;margin-left:auto;}" +
-                ".code-block-language{font:600 12px/1.2 'Segoe UI','Microsoft YaHei UI',Arial,sans-serif;color:" + codeChromeText + ";background:" + codeButton + ";border:1px solid " + line + ";border-radius:999px;padding:4px 8px;letter-spacing:.02em;text-transform:uppercase;}" +
-                ".copy-code{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;min-width:28px;padding:0;border:1px solid " + line + ";border-radius:6px;background:" + codeButton + ";color:" + muted + ";cursor:pointer;}" +
-                ".copy-code:hover{background:" + codeButtonHover + ";color:" + text + ";}.copy-code.copied{border-color:" + accent + ";color:" + accent + ";}.copy-code.failed{border-color:#dc2626;color:#dc2626;}" +
-                ".copy-icon{position:relative;display:block;width:18px;height:18px;}.copy-icon:before,.copy-icon:after{content:'';position:absolute;box-sizing:border-box;width:12px;height:14px;border:2px solid currentColor;border-radius:4px;background:" + codeButton + ";}.copy-icon:before{left:2px;top:4px;opacity:.82;}.copy-icon:after{left:5px;top:1px;}.copy-code:hover .copy-icon:before,.copy-code:hover .copy-icon:after{background:" + codeButtonHover + ";}.copy-code.copied .copy-icon:before{display:none;}.copy-code.copied .copy-icon:after{width:14px;height:8px;border:0;border-left:2px solid currentColor;border-bottom:2px solid currentColor;border-radius:0;background:transparent;transform:rotate(-45deg);left:3px;top:4px;}" +
-                ".code-block pre{background:transparent;border:0;border-radius:0;margin:0;padding:18px 20px;overflow:auto;line-height:1.65;tab-size:4;color:" + codeInk + ";font-family:'Cascadia Mono',Consolas,'Courier New',monospace;font-size:" + CssSize(15f) + ";}" +
-                "pre{background:" + codeBlock + ";border:1px solid rgba(148,163,184,.28);border-radius:8px;margin:0;padding:18px 20px;overflow:auto;line-height:1.65;tab-size:4;color:" + codeInk + ";}" +
-                "code{background:" + codeInline + ";border:1px solid " + line + ";border-radius:4px;padding:2px 5px;font-family:'Cascadia Mono',Consolas,monospace;font-size:" + CssSize(15f) + ";color:" + inlineCodeInk + ";}.code-block code,pre code{border:0;padding:0;background:transparent;color:inherit;}" +
-                ".hl-keyword{color:" + hlKeyword + ";font-weight:600;}.hl-string{color:" + hlString + ";}.hl-comment{color:" + hlComment + ";font-style:italic;}.hl-number{color:" + hlNumber + ";}.hl-function,.hl-builtin{color:" + hlFunction + ";}.hl-class{color:" + hlClass + ";font-weight:600;}.hl-constant{color:" + hlKeyword + ";}.hl-decorator{color:" + hlDecorator + ";}" +
-                ".mermaid{background:" + code + ";border:1px solid " + line + ";border-radius:6px;margin:0;padding:16px;overflow:auto;text-align:center;}" +
-                ".table-wrap{overflow-x:auto;margin:0;}table{border-collapse:collapse;min-width:100%;font-size:" + CssSize(16f) + ";}th,td{border:1px solid " + line + ";padding:10px 12px;text-align:left;vertical-align:top;}th{background:" + code + ";font-weight:700;}" +
-                ".toc{background:" + code + ";border:1px solid " + line + ";border-radius:6px;margin:0;padding:14px 16px;}.toc strong{display:block;margin-bottom:8px;}.toc ul{list-style:none;margin:0;padding:0;}.toc li{margin:4px 0;}" +
-                ".front-matter{background:" + code + ";border:1px solid " + line + ";border-radius:6px;margin:0;padding:10px 12px;}.front-matter summary{cursor:pointer;color:" + muted + ";font-weight:700;}.front-matter pre{border:0;margin:8px 0 0;padding:0;}" +
-                ".alert{border:1px solid " + line + ";border-left:5px solid " + accent + ";border-radius:6px;background:" + code + ";margin:0;padding:12px 14px;}.alert strong{display:block;margin-bottom:4px;}.alert-warning,.alert-caution{border-left-color:#d97706;}" +
-                ".math-block,.math-inline{font-family:Cambria Math,'Times New Roman',serif;}.math-block{margin:0;padding:6px 0;white-space:pre-wrap;text-align:center;overflow-x:auto;}.math-inline{padding:0 2px;}.mjx-container{font-size:112%;line-height:1.35;}" +
-                ".footnotes{border-top:1px solid " + line + ";margin-top:18px;padding-top:12px;color:" + muted + ";}.footnotes h2{font-size:" + CssSize(18f) + ";}.footnote-back{font-size:0.9em;}mark{background:" + markBg + ";color:" + markText + ";padding:1px 3px;border-radius:3px;}" +
-                "img{max-width:100%;height:auto;border-radius:6px;cursor:zoom-in;}hr{border:0;height:1px;background:linear-gradient(90deg,transparent 0," + line + " 14%," + line + " 86%,transparent 100%);margin:0;border-radius:999px;}input[type=checkbox]{vertical-align:middle;margin-right:7px;}" +
-                ".image-lightbox{position:fixed;z-index:9999;left:0;top:0;right:0;bottom:0;background:rgba(10,14,20,.82);display:flex;align-items:center;justify-content:center;padding:32px;box-sizing:border-box;}.image-lightbox img{max-width:96vw;max-height:92vh;border-radius:8px;box-shadow:0 18px 60px rgba(0,0,0,.42);cursor:zoom-out;background:#fff;}" +
-                ".missing-image-note{display:inline-block;border:1px dashed #ef4444;color:#fecaca;background:rgba(127,29,29,.24);border-radius:6px;padding:8px 10px;font-size:" + CssSize(14f) + ";line-height:1.5;}" +
-                ".search-hit{background:" + searchHitBg + ";color:" + searchHitText + ";border-radius:3px;padding:1px 2px;}.search-hit-active{background:" + searchHitActiveBg + ";color:#fff;}" +
-                "</style>" + mathJax + BuildMermaidScript() + BuildCodeCopyScript() + "</head><body><div class=\"page\">" + body.ToString() + "</div>" + script.ToString() + "</body></html>";
+            return "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">" +
+                baseTag + BuildPreviewStyleBlock() + BuildMathJaxScript() + BuildMermaidScript() + BuildCodeCopyScript() +
+                "</head><body class=\"md-mode-interactive\"><div class=\"page\">" + body.ToString() + "</div>" +
+                BuildPreviewConfigScript(sources.ToString(), autoScrollSearchHit, previewScrollKey, pendingEditBlockId, pendingEditStartLine) +
+                BuildPreviewScript() + "</body></html>";
         }
         private List<MarkdownEditBlock> BuildMarkdownEditBlocks(string markdown)
         {
@@ -1826,74 +3429,12 @@ namespace MDreader
         }
         private string BuildHtmlDocument(string body)
         {
-            string bg = darkMode ? "#0d1117" : "#eef2f6";
-            string panel = darkMode ? "#141b24" : "#ffffff";
-            string text = darkMode ? "#d8dee9" : "#17202b";
-            string muted = darkMode ? "#9aa7b8" : "#536274";
-            string line = darkMode ? "#273241" : "#d7e0ea";
-            string code = darkMode ? "#151b23" : "#f4f7fa";
-            string codeBlock = darkMode ? "#111821" : "#f8fafc";
-            string codeToolbar = darkMode ? "#151e29" : "#eef3f8";
-            string codeInline = darkMode ? "#182230" : "#eef4f8";
-            string codeButton = darkMode ? "#182230" : "#ffffff";
-            string codeButtonHover = darkMode ? "#223045" : "#e6edf5";
-            string codeShadow = darkMode ? "none" : "0 8px 18px rgba(31,42,55,.06)";
-            string codeInk = darkMode ? "#d4dce8" : "#24292f";
-            string inlineCodeInk = darkMode ? "#d7e2ef" : "#17202b";
-            string codeChromeText = darkMode ? "#aebacd" : "#57606a";            string hlKeyword = darkMode ? "#c586c0" : "#0000ff";
-            string hlString = darkMode ? "#ce9178" : "#a31515";
-            string hlComment = darkMode ? "#6a9955" : "#008000";
-            string hlNumber = darkMode ? "#b5cea8" : "#098658";
-            string hlFunction = darkMode ? "#dcdcaa" : "#795e26";
-            string hlClass = darkMode ? "#4ec9b0" : "#267f99";
-            string hlDecorator = darkMode ? "#d7ba7d" : "#af00db";
-            string accent = darkMode ? "#8cc7ff" : "#0f766e";
-            string shadow = darkMode ? "none" : "0 8px 22px rgba(31,42,55,.07)";
-            string markBg = darkMode ? "#463918" : "#fef3c7";
-            string markText = darkMode ? "#f6e6a8" : "#1f2937";            string baseHref = GetBaseHref();
+            string baseHref = GetBaseHref();
             string baseTag = string.IsNullOrEmpty(baseHref) ? string.Empty : "<base href=\"" + HtmlAttribute(baseHref) + "\">";
-            string mathJax =
-                "<script>" +
-                "window.MathJax={" +
-                "tex:{inlineMath:[[\"\\\\(\",\"\\\\)\"],[\"$\",\"$\"]],displayMath:[[\"\\\\[\",\"\\\\]\"],[\"$$\",\"$$\"]],processEscapes:true}," +
-                "options:{skipHtmlTags:[\"script\",\"noscript\",\"style\",\"textarea\",\"pre\",\"code\"]}," +
-                "chtml:{scale:1,matchFontHeight:false}" +
-                "};" +
-                "</script>" +
-                "<script async src=\"https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js\"></script>";
-
-            return "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">" + baseTag + "<style>" +
-                "html,body{min-height:100%;}html{-ms-text-size-adjust:100%;}body{font-family:'Microsoft YaHei','Microsoft YaHei UI','Segoe UI',Arial,sans-serif;font-size:" + CssSize(18f) + ";line-height:1.86;margin:0;color:" + text + ";background:" + bg + ";}" +
-                ".page{max-width:1040px;margin:0 auto;padding:30px 42px 76px;box-sizing:border-box;}" +
-                ".md-section{display:block;background:" + panel + ";border:1px solid " + line + ";border-radius:6px;margin:0 0 18px;padding:24px 28px;box-shadow:" + shadow + ";box-sizing:border-box;}" +
-                ".md-section-level-1{border-top:4px solid " + accent + ";}" +
-                "h1,h2,h3,h4,h5,h6{font-weight:700;line-height:1.36;margin:0 0 13px;color:" + text + ";word-break:break-word;}" +
-                "h1{font-size:" + CssSize(31f) + ";padding-bottom:12px;border-bottom:1px solid " + line + ";}h2{font-size:" + CssSize(24f) + ";}h3{font-size:" + CssSize(20f) + ";}h4,h5,h6{font-size:" + CssSize(18f) + ";}" +
-                "p{margin:11px 0 0;}a{color:" + accent + ";text-decoration:none;}a:hover{text-decoration:underline;}" +
-                "blockquote{border-left:4px solid " + accent + ";color:" + muted + ";background:" + code + ";margin:15px 0 0;padding:11px 15px;}blockquote p{margin:0;}" +
-                "ul,ol{margin:11px 0 0 1.45em;padding:0;}li{margin:6px 0;}" +
-                ".code-block{position:relative;background:" + codeBlock + ";border:1px solid " + line + ";border-radius:8px;margin:15px 0 0;overflow:hidden;box-shadow:" + codeShadow + ";}" +
-                ".code-block-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;background:" + codeToolbar + ";border-bottom:1px solid " + line + ";padding:7px 10px 7px 13px;}" +
-                ".code-block-title{font:600 12px/1.2 'Segoe UI','Microsoft YaHei UI',Arial,sans-serif;color:" + muted + ";}.code-block-actions{display:flex;align-items:center;gap:8px;margin-left:auto;}" +
-                ".code-block-language{font:600 12px/1.2 'Segoe UI','Microsoft YaHei UI',Arial,sans-serif;color:" + codeChromeText + ";background:" + codeButton + ";border:1px solid " + line + ";border-radius:999px;padding:4px 8px;letter-spacing:.02em;text-transform:uppercase;}" +
-                ".copy-code{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;min-width:28px;padding:0;border:1px solid " + line + ";border-radius:6px;background:" + codeButton + ";color:" + muted + ";cursor:pointer;}" +
-                ".copy-code:hover{background:" + codeButtonHover + ";color:" + text + ";}.copy-code.copied{border-color:" + accent + ";color:" + accent + ";}.copy-code.failed{border-color:#dc2626;color:#dc2626;}" +
-                ".copy-icon{position:relative;display:block;width:18px;height:18px;}.copy-icon:before,.copy-icon:after{content:'';position:absolute;box-sizing:border-box;width:12px;height:14px;border:2px solid currentColor;border-radius:4px;background:" + codeButton + ";}.copy-icon:before{left:2px;top:4px;opacity:.82;}.copy-icon:after{left:5px;top:1px;}.copy-code:hover .copy-icon:before,.copy-code:hover .copy-icon:after{background:" + codeButtonHover + ";}.copy-code.copied .copy-icon:before{display:none;}.copy-code.copied .copy-icon:after{width:14px;height:8px;border:0;border-left:2px solid currentColor;border-bottom:2px solid currentColor;border-radius:0;background:transparent;transform:rotate(-45deg);left:3px;top:4px;}" +
-                ".code-block pre{background:transparent;border:0;border-radius:0;margin:0;padding:18px 20px;overflow:auto;line-height:1.65;tab-size:4;color:" + codeInk + ";font-family:'Cascadia Mono',Consolas,'Courier New',monospace;font-size:" + CssSize(15f) + ";}" +
-                "pre{background:" + codeBlock + ";border:1px solid rgba(148,163,184,.28);border-radius:8px;margin:15px 0 0;padding:18px 20px;overflow:auto;line-height:1.65;tab-size:4;color:" + codeInk + ";}" +
-                "code{background:" + codeInline + ";border:1px solid " + line + ";border-radius:4px;padding:2px 5px;font-family:'Cascadia Mono',Consolas,monospace;font-size:" + CssSize(15f) + ";color:" + inlineCodeInk + ";}.code-block code,pre code{border:0;padding:0;background:transparent;color:inherit;}" +
-                ".hl-keyword{color:" + hlKeyword + ";font-weight:600;}.hl-string{color:" + hlString + ";}.hl-comment{color:" + hlComment + ";font-style:italic;}.hl-number{color:" + hlNumber + ";}.hl-function,.hl-builtin{color:" + hlFunction + ";}.hl-class{color:" + hlClass + ";font-weight:600;}.hl-constant{color:" + hlKeyword + ";}.hl-decorator{color:" + hlDecorator + ";}" +
-                ".mermaid{background:" + code + ";border:1px solid " + line + ";border-radius:6px;margin:15px 0 0;padding:16px;overflow:auto;text-align:center;}" +
-                ".table-wrap{overflow-x:auto;margin:15px 0 0;}table{border-collapse:collapse;min-width:100%;font-size:" + CssSize(16f) + ";}th,td{border:1px solid " + line + ";padding:10px 12px;text-align:left;vertical-align:top;}th{background:" + code + ";font-weight:700;}" +
-                ".toc{background:" + code + ";border:1px solid " + line + ";border-radius:6px;margin:12px 0 4px;padding:14px 16px;}.toc strong{display:block;margin-bottom:8px;}.toc ul{list-style:none;margin:0;padding:0;}.toc li{margin:4px 0;}.toc-level-2{padding-left:14px;}.toc-level-3,.toc-level-4,.toc-level-5,.toc-level-6{padding-left:28px;color:" + muted + ";}" +
-                ".front-matter{background:" + code + ";border:1px solid " + line + ";border-radius:6px;margin:10px 0 0;padding:10px 12px;}.front-matter summary{cursor:pointer;color:" + muted + ";font-weight:700;}.front-matter pre{border:0;margin:8px 0 0;padding:0;}" +
-                ".alert{border:1px solid " + line + ";border-left:5px solid " + accent + ";border-radius:6px;background:" + code + ";margin:15px 0 0;padding:12px 14px;}.alert strong{display:block;margin-bottom:4px;}.alert-warning,.alert-caution{border-left-color:#d97706;}" +
-                ".math-block,.math-inline{font-family:Cambria Math,'Times New Roman',serif;}.math-block{margin:18px 0 0;padding:6px 0;white-space:pre-wrap;text-align:center;overflow-x:auto;}.math-inline{padding:0 2px;}.mjx-container{font-size:112%;line-height:1.35;}.math-inline .mjx-container{display:inline-block;vertical-align:-.12em;}.math-block .mjx-container{margin:0 auto;}" +
-                ".footnotes{border-top:1px solid " + line + ";margin-top:18px;padding-top:12px;color:" + muted + ";}.footnotes h2{font-size:" + CssSize(18f) + ";}.footnote-back{font-size:0.9em;}mark{background:" + markBg + ";color:" + markText + ";padding:1px 3px;border-radius:3px;}" +
-                "img{max-width:100%;height:auto;border-radius:6px;}hr{border:0;height:1px;background:linear-gradient(90deg,transparent 0," + line + " 14%," + line + " 86%,transparent 100%);margin:24px 0;border-radius:999px;}input[type=checkbox]{vertical-align:middle;margin-right:7px;}" +
-                "</style>" + mathJax + BuildMermaidScript() + BuildCodeCopyScript() + "</head><body><div class=\"page\">" + body + "</div></body></html>";
+            return "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">" +
+                baseTag + BuildPreviewStyleBlock() + BuildMathJaxScript() + BuildMermaidScript() + BuildCodeCopyScript() +
+                "</head><body class=\"md-mode-export\"><div class=\"page\">" + body + "</div></body></html>";
         }
-
         private void UpdateOutline()
         {
             int selected = outline.SelectedIndex;
@@ -1958,7 +3499,6 @@ namespace MDreader
             Font font = level <= 2 ? outlineBoldFont : outline.Font;
             var rect = new Rectangle(e.Bounds.Left + indent, e.Bounds.Top, Math.Max(20, e.Bounds.Width - indent - 8), e.Bounds.Height);
             TextRenderer.DrawText(e.Graphics, text, font, rect, textColor, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            e.DrawFocusRectangle();
         }
 
         private void JumpToHeading()
@@ -2306,13 +3846,14 @@ namespace MDreader
             public string[] Alignments;
         }
 
-        private void InsertTableTemplate()
+        private async void InsertTableTemplate()
         {
             var rows = new List<string[]>();
             rows.Add(new string[] { "列 1", "列 2", "列 3" });
             rows.Add(new string[] { "内容", "内容", "内容" });
             rows.Add(new string[] { "内容", "内容", "内容" });
             string table = FormatMarkdownTable(rows, new string[] { string.Empty, string.Empty, string.Empty });
+            if (await TryRunPreviewEditorCommandAsync("insertBlock", table)) return;
             int insertAt = editor.SelectionStart;
             string prefix = insertAt > 0 && editor.Text[insertAt - 1] != '\n' ? Environment.NewLine + Environment.NewLine : string.Empty;
             string suffix = insertAt < editor.TextLength && editor.Text[insertAt] != '\r' && editor.Text[insertAt] != '\n' ? Environment.NewLine + Environment.NewLine : string.Empty;
@@ -2663,14 +4204,13 @@ namespace MDreader
 
         private void ReplaceCurrentTable(MarkdownTableRange table, string formatted, int caretLineOffset, int caretColumn)
         {
-            int start = editor.GetFirstCharIndexFromLine(table.StartLine);
-            if (start < 0) return;
-            int end = table.EndLine + 1 < editor.Lines.Length ? editor.GetFirstCharIndexFromLine(table.EndLine + 1) : editor.TextLength;
-            if (end < start) end = editor.TextLength;
-            bool hasFollowingLine = table.EndLine + 1 < editor.Lines.Length;
-            string replacement = formatted + (hasFollowingLine ? Environment.NewLine : string.Empty);
-            int caretOffset = GetTableCaretOffset(formatted, caretLineOffset, caretColumn);
-            ReplaceEditorRange(start, end - start, replacement, caretOffset);
+            if (editor == null || table == null) return;
+            string original = editor.Text ?? string.Empty;
+            string updated = MarkdownTableMutation.ReplacePhysicalLineRange(original, table.StartLine, table.EndLine, formatted);
+            int tableStart = MarkdownTableMutation.GetPhysicalLineStart(updated, table.StartLine);
+            if (tableStart < 0) return;
+            int caretOffset = tableStart + GetTableCaretOffset(formatted, caretLineOffset, caretColumn);
+            ReplaceEditorRange(0, editor.TextLength, NormalizeForEditor(updated), caretOffset);
         }
 
         private int GetTableCaretOffset(string formatted, int lineOffset, int column)
@@ -2709,6 +4249,9 @@ namespace MDreader
                 formattingEditor = false;
             }
             dirty = true;
+            UpdateActiveDocumentState();
+            QueueAutoSave();
+            QueueOutlineRefresh();
             RenderAll();
             QueueEditorHighlighting();
             UpdateStatus();
@@ -2833,20 +4376,25 @@ namespace MDreader
             return Directory.GetCurrentDirectory();
         }
 
-        private void InsertImageMarkdownLinks(List<string> imagePaths)
+        private async void InsertImageMarkdownLinks(List<string> imagePaths)
         {
             if (imagePaths == null || imagePaths.Count == 0) return;
             var builder = new StringBuilder();
-            int insertAt = editor.SelectionStart;
-            if (insertAt > 0 && editor.Text[insertAt - 1] != '\n') builder.AppendLine();
             for (int i = 0; i < imagePaths.Count; i++)
             {
                 string relative = ToMarkdownPath(imagePaths[i]);
                 string alt = Path.GetFileNameWithoutExtension(imagePaths[i]).Replace("[", " ").Replace("]", " ").Trim();
                 builder.Append("![").Append(alt).Append("](").Append(relative).AppendLine(")");
             }
-            if (insertAt < editor.TextLength && editor.Text[insertAt] != '\r' && editor.Text[insertAt] != '\n') builder.AppendLine();
-            editor.SelectedText = builder.ToString();
+            string markdown = builder.ToString();
+            if (await TryRunPreviewEditorCommandAsync("insertBlock", markdown)) return;
+
+            int insertAt = editor.SelectionStart;
+            var fallback = new StringBuilder();
+            if (insertAt > 0 && editor.Text[insertAt - 1] != '\n') fallback.AppendLine();
+            fallback.Append(markdown);
+            if (insertAt < editor.TextLength && editor.Text[insertAt] != '\r' && editor.Text[insertAt] != '\n') fallback.AppendLine();
+            editor.SelectedText = fallback.ToString();
         }
 
         private string ToMarkdownPath(string targetPath)
@@ -3019,32 +4567,321 @@ namespace MDreader
             searchBox.SelectAll();
         }
 
+        private void ReplaceText()
+        {
+            if (navigationTabs != null && searchPage != null) navigationTabs.SelectedTab = searchPage;
+            if (searchBox != null && string.IsNullOrEmpty(searchBox.Text))
+            {
+                searchBox.Focus();
+                searchBox.SelectAll();
+                return;
+            }
+            if (replaceBox == null) return;
+            replaceBox.Focus();
+            replaceBox.SelectAll();
+        }
+
+        private string GetSearchQueryFromUi()
+        {
+            return searchBox == null || searchBox.Text == null ? string.Empty : searchBox.Text;
+        }
+
+        private string GetReplacementTextFromUi()
+        {
+            return replaceBox == null || replaceBox.Text == null ? string.Empty : replaceBox.Text;
+        }
+
+        private SearchOptions GetSearchOptionsFromUi()
+        {
+            return new SearchOptions
+            {
+                MatchCase = searchCaseCheck != null && searchCaseCheck.Checked,
+                WholeWord = searchWholeWordCheck != null && searchWholeWordCheck.Checked,
+                UseRegex = searchRegexCheck != null && searchRegexCheck.Checked
+            };
+        }
+
+        private void CaptureActiveSearchFromUi()
+        {
+            string query = GetSearchQueryFromUi();
+            activeSearchQuery = string.IsNullOrEmpty(query) ? string.Empty : query;
+            activeSearchOptions = GetSearchOptionsFromUi();
+        }
+
+        private void RefreshSearchWithCurrentOptions()
+        {
+            if (searchBox == null) return;
+            CancelWorkspaceSearch();
+            CaptureActiveSearchFromUi();
+            activeSearchHitIndex = -1;
+            scrollToSearchHitOnRender = false;
+            BuildSearchResults(activeSearchQuery, false);
+            RenderAllNow();
+        }
+
         private void RunDocumentSearch()
         {
-            string query = searchBox == null ? string.Empty : searchBox.Text;
-            activeSearchQuery = string.IsNullOrWhiteSpace(query) ? string.Empty : query;
+            CancelWorkspaceSearch();
+            CaptureActiveSearchFromUi();
             activeSearchHitIndex = -1;
             BuildSearchResults(activeSearchQuery, true);
             scrollToSearchHitOnRender = activeSearchHitIndex >= 0;
             RenderAllNow();
         }
 
-        private void RunWorkspaceSearch()
+        private async void RunWorkspaceSearch()
         {
-            string query = searchBox == null ? string.Empty : searchBox.Text;
-            activeSearchQuery = string.IsNullOrWhiteSpace(query) ? string.Empty : query;
+            CaptureActiveSearchFromUi();
             activeSearchHitIndex = -1;
-            BuildWorkspaceSearchResults(activeSearchQuery, true);
+            scrollToSearchHitOnRender = false;
+            string query = activeSearchQuery;
+            SearchOptions options = activeSearchOptions.Clone();
+            if (string.IsNullOrEmpty(query))
+            {
+                CancelWorkspaceSearch();
+                ClearSearchResultsOnly();
+                RenderAllNow();
+                return;
+            }
+
+            string error;
+            Regex regex = CreateSearchRegex(query, options, out error);
+            if (regex == null)
+            {
+                CancelWorkspaceSearch();
+                ShowSearchError(error);
+                return;
+            }
+
+            CancelWorkspaceSearch();
+            int searchVersion = ++workspaceSearchVersion;
+            var cancellation = new System.Threading.CancellationTokenSource();
+            workspaceSearchCancellation = cancellation;
+            string workspaceRoot = GetCurrentWorkspaceDirectory();
+            string pathSnapshot = currentFile;
+            string textSnapshot = editor.Text;
+            ShowSearchMessage("正在全局搜索...");
+            UpdateStatus();
+
+            WorkspaceSearchResult result = null;
+            try
+            {
+                result = await Task.Factory.StartNew(delegate
+                {
+                    return BuildWorkspaceSearchResult(workspaceRoot, pathSnapshot, textSnapshot, regex, cancellation.Token);
+                }, cancellation.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (searchVersion == workspaceSearchVersion) ShowSearchMessage("全局搜索失败：" + ex.Message);
+                return;
+            }
+            finally
+            {
+                if (workspaceSearchCancellation == cancellation) workspaceSearchCancellation = null;
+            }
+
+            if (IsDisposed || cancellation.IsCancellationRequested || searchVersion != workspaceSearchVersion || result == null) return;
+            ApplyWorkspaceSearchResult(result, true);
             if (searchHits.Count > 0) JumpToSearchHit(0);
+            else RenderAllNow();
+            UpdateStatus();
+        }
+
+        private void ReplaceSelectedSearchHit()
+        {
+            CaptureActiveSearchFromUi();
+            if (string.IsNullOrEmpty(activeSearchQuery)) return;
+
+            string error;
+            Regex regex = CreateSearchRegex(activeSearchQuery, activeSearchOptions, out error);
+            if (regex == null)
+            {
+                ShowSearchError(error);
+                return;
+            }
+
+            int selectedIndex = searchResults == null ? -1 : searchResults.SelectedIndex;
+            if (searchHits.Count == 0 || selectedIndex < 0 || selectedIndex >= searchHits.Count || !IsHitInCurrentDocument(searchHits[selectedIndex]))
+            {
+                BuildSearchResults(activeSearchQuery, true);
+                selectedIndex = searchResults == null ? -1 : searchResults.SelectedIndex;
+            }
+            if (searchHits.Count == 0) return;
+            if (selectedIndex < 0 || selectedIndex >= searchHits.Count) selectedIndex = 0;
+
+            SearchHit hit = searchHits[selectedIndex];
+            if (!IsHitInCurrentDocument(hit))
+            {
+                BuildSearchResults(activeSearchQuery, true);
+                if (searchHits.Count == 0) return;
+                selectedIndex = 0;
+                hit = searchHits[0];
+            }
+
+            if (!TryReplaceHit(hit, regex, GetReplacementTextFromUi(), activeSearchOptions, out error))
+            {
+                if (!string.IsNullOrWhiteSpace(error)) MessageBox.Show(this, error, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                BuildSearchResults(activeSearchQuery, true);
+                return;
+            }
+
+            QueueAutoSave();
+            BuildSearchResults(activeSearchQuery, false);
+            if (searchHits.Count > 0)
+            {
+                int nextIndex = Math.Min(selectedIndex, searchHits.Count - 1);
+                if (searchResults != null) searchResults.SelectedIndex = nextIndex;
+                JumpToSearchHit(nextIndex);
+            }
             else
             {
+                activeSearchHitIndex = -1;
                 scrollToSearchHitOnRender = false;
                 RenderAllNow();
             }
+            UpdateStatus();
+        }
+
+        private void ReplaceAllInCurrentDocument()
+        {
+            CaptureActiveSearchFromUi();
+            if (string.IsNullOrEmpty(activeSearchQuery)) return;
+
+            string error;
+            Regex regex = CreateSearchRegex(activeSearchQuery, activeSearchOptions, out error);
+            if (regex == null)
+            {
+                ShowSearchError(error);
+                return;
+            }
+
+            string replacement = GetReplacementTextFromUi();
+            int count = 0;
+            string replaced;
+            try
+            {
+                replaced = regex.Replace(editor.Text, delegate(Match match)
+                {
+                    if (!match.Success || match.Length == 0) return match.Value;
+                    count++;
+                    return BuildReplacementText(match, replacement, activeSearchOptions);
+                });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "替换文本无效：\r\n" + ex.Message, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (count == 0)
+            {
+                BuildSearchResults(activeSearchQuery, true);
+                MessageBox.Show(this, "没有找到可替换的匹配内容。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            editor.Text = NormalizeForEditor(replaced);
+            editor.SelectionStart = 0;
+            editor.SelectionLength = 0;
+            dirty = true;
+            UpdateActiveDocumentState();
+            QueueAutoSave();
+            BuildSearchResults(activeSearchQuery, false);
+            activeSearchHitIndex = -1;
+            scrollToSearchHitOnRender = false;
+            RenderAllNow();
+            UpdateStatus();
+            MessageBox.Show(this, "已替换 " + count.ToString(CultureInfo.InvariantCulture) + " 处。", "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private bool IsHitInCurrentDocument(SearchHit hit)
+        {
+            if (hit == null) return false;
+            if (string.IsNullOrWhiteSpace(hit.Path) && string.IsNullOrWhiteSpace(currentFile)) return true;
+            if (string.IsNullOrWhiteSpace(hit.Path) || string.IsNullOrWhiteSpace(currentFile)) return false;
+            try { return string.Equals(Path.GetFullPath(hit.Path), Path.GetFullPath(currentFile), StringComparison.OrdinalIgnoreCase); }
+            catch { return string.Equals(hit.Path, currentFile, StringComparison.OrdinalIgnoreCase); }
+        }
+
+        private bool TryReplaceHit(SearchHit hit, Regex regex, string replacement, SearchOptions options, out string error)
+        {
+            error = null;
+            if (hit == null || regex == null) return false;
+            string[] lines = NormalizeMarkdownNewlines(editor.Text).Split('\n');
+            if (hit.Line < 0 || hit.Line >= lines.Length) return false;
+            Match match = FindSearchMatchAt(regex, lines[hit.Line], hit.Column);
+            if (match == null) return false;
+
+            string replacementText;
+            try { replacementText = BuildReplacementText(match, replacement, options); }
+            catch (Exception ex)
+            {
+                error = "替换文本无效：\r\n" + ex.Message;
+                return false;
+            }
+
+            int lineStart = editor.GetFirstCharIndexFromLine(hit.Line);
+            if (lineStart < 0) return false;
+            int start = Math.Min(editor.TextLength, lineStart + match.Index);
+            int length = Math.Min(match.Length, Math.Max(0, editor.TextLength - start));
+            editor.Select(start, length);
+            editor.SelectedText = replacementText;
+            dirty = true;
+            UpdateActiveDocumentState();
+            return true;
+        }
+
+        private string BuildReplacementText(Match match, string replacement, SearchOptions options)
+        {
+            if (match == null) return replacement ?? string.Empty;
+            if (options != null && options.UseRegex) return match.Result(replacement ?? string.Empty);
+            return replacement ?? string.Empty;
+        }
+
+        private Match FindSearchMatchAt(Regex regex, string line, int column)
+        {
+            if (regex == null || line == null) return null;
+            MatchCollection matches = regex.Matches(line);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                Match match = matches[i];
+                if (!match.Success || match.Length == 0) continue;
+                if (match.Index == column) return match;
+            }
+            return null;
+        }
+
+        private void CancelWorkspaceSearch()
+        {
+            workspaceSearchVersion++;
+            if (workspaceSearchCancellation == null) return;
+            try { workspaceSearchCancellation.Cancel(); }
+            catch { }
+            workspaceSearchCancellation = null;
+        }
+
+        private void ShowSearchMessage(string message)
+        {
+            searchHits.Clear();
+            activeSearchHitIndex = -1;
+            if (searchResults == null) return;
+            updatingSearchResults = true;
+            try
+            {
+                searchResults.Items.Clear();
+                if (!string.IsNullOrWhiteSpace(message)) searchResults.Items.Add(message);
+            }
+            finally { updatingSearchResults = false; }
         }
 
         private void ClearSearchResultsOnly()
         {
+            CancelWorkspaceSearch();
             searchHits.Clear();
             if (searchResults == null) return;
             updatingSearchResults = true;
@@ -3055,13 +4892,21 @@ namespace MDreader
         private void BuildSearchResults(string query, bool selectFirst)
         {
             searchHits.Clear();
+            activeSearchHitIndex = -1;
             if (searchResults == null) return;
             updatingSearchResults = true;
             try
             {
                 searchResults.Items.Clear();
-                if (string.IsNullOrWhiteSpace(query)) return;
-                AddSearchHitsForText(currentFile, editor.Text, query);
+                if (string.IsNullOrEmpty(query)) return;
+                string error;
+                Regex regex = CreateSearchRegex(query, activeSearchOptions, out error);
+                if (regex == null)
+                {
+                    if (!string.IsNullOrWhiteSpace(error)) searchResults.Items.Add(error);
+                    return;
+                }
+                AddSearchHitsForText(currentFile, editor.Text, regex);
                 if (searchHits.Count == 0)
                 {
                     searchResults.Items.Add("没有找到匹配内容");
@@ -3078,40 +4923,55 @@ namespace MDreader
             }
         }
 
-        private void BuildWorkspaceSearchResults(string query, bool selectFirst)
+        private WorkspaceSearchResult BuildWorkspaceSearchResult(string workspaceRoot, string currentPathSnapshot, string currentTextSnapshot, Regex regex, System.Threading.CancellationToken cancellationToken)
+        {
+            var result = new WorkspaceSearchResult();
+            if (regex == null) return result;
+            bool truncated;
+            List<string> files = CollectWorkspaceDocumentFiles(workspaceRoot, 800, out truncated, cancellationToken);
+            result.FileCount = files.Count;
+            result.Truncated = truncated;
+            for (int i = 0; i < files.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string text;
+                try
+                {
+                    text = string.Equals(files[i], currentPathSnapshot, StringComparison.OrdinalIgnoreCase) ? currentTextSnapshot : ReadTextFile(files[i]);
+                }
+                catch
+                {
+                    continue;
+                }
+                AddSearchHitsForText(result.Hits, files[i], text, regex);
+            }
+            return result;
+        }
+
+        private void ApplyWorkspaceSearchResult(WorkspaceSearchResult result, bool selectFirst)
         {
             searchHits.Clear();
-            if (searchResults == null) return;
+            activeSearchHitIndex = -1;
+            if (searchResults == null || result == null) return;
             updatingSearchResults = true;
             try
             {
                 searchResults.Items.Clear();
-                if (string.IsNullOrWhiteSpace(query)) return;
-                bool truncated;
-                List<string> files = CollectWorkspaceDocumentFiles(800, out truncated);
-                for (int i = 0; i < files.Count; i++)
+                for (int i = 0; i < result.Hits.Count; i++)
                 {
-                    string text;
-                    try
-                    {
-                        text = string.Equals(files[i], currentFile, StringComparison.OrdinalIgnoreCase) ? editor.Text : ReadTextFile(files[i]);
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-                    AddSearchHitsForText(files[i], text, query);
+                    searchHits.Add(result.Hits[i]);
+                    searchResults.Items.Add(result.Hits[i]);
                 }
                 if (searchHits.Count == 0)
                 {
-                    searchResults.Items.Add(files.Count == 0 ? "当前工作区没有 Markdown 文档" : "没有找到匹配内容");
+                    searchResults.Items.Add(result.FileCount == 0 ? "当前工作区没有 Markdown 文档" : "没有找到匹配内容");
                 }
                 else if (selectFirst)
                 {
                     activeSearchHitIndex = searchHits[0].RenderIndex;
                     searchResults.SelectedIndex = 0;
                 }
-                if (truncated) searchResults.Items.Add("已搜索前 800 个文档");
+                if (result.Truncated) searchResults.Items.Add("已搜索前 800 个文档");
             }
             finally
             {
@@ -3119,29 +4979,58 @@ namespace MDreader
             }
         }
 
-        private void AddSearchHitsForText(string path, string text, string query)
+        private Regex CreateSearchRegex(string query, SearchOptions options, out string error)
         {
-            if (string.IsNullOrEmpty(query) || text == null) return;
+            error = null;
+            if (string.IsNullOrEmpty(query)) return null;
+            if (options == null) options = new SearchOptions();
+            string pattern = options.UseRegex ? query : Regex.Escape(query);
+            if (options.WholeWord) pattern = @"(?<![\p{L}\p{Nd}_])(?:" + pattern + @")(?![\p{L}\p{Nd}_])";
+            RegexOptions regexOptions = RegexOptions.Multiline;
+            if (!options.MatchCase) regexOptions |= RegexOptions.IgnoreCase;
+            try { return new Regex(pattern, regexOptions); }
+            catch (ArgumentException ex)
+            {
+                error = "正则表达式无效：" + ex.Message;
+                return null;
+            }
+        }
+
+        private void ShowSearchError(string error)
+        {
+            if (string.IsNullOrWhiteSpace(error)) return;
+            MessageBox.Show(this, error, "MDreader", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private void AddSearchHitsForText(string path, string text, Regex regex)
+        {
+            int start = searchHits.Count;
+            AddSearchHitsForText(searchHits, path, text, regex);
+            if (searchResults == null) return;
+            for (int i = start; i < searchHits.Count; i++) searchResults.Items.Add(searchHits[i]);
+        }
+
+        private void AddSearchHitsForText(List<SearchHit> target, string path, string text, Regex regex)
+        {
+            if (target == null || regex == null || text == null) return;
             string[] lines = NormalizeMarkdownNewlines(text).Split('\n');
             int renderIndex = 0;
             for (int line = 0; line < lines.Length; line++)
             {
-                int start = 0;
-                while (start <= lines[line].Length)
+                MatchCollection matches = regex.Matches(lines[line]);
+                for (int i = 0; i < matches.Count; i++)
                 {
-                    int index = lines[line].IndexOf(query, start, StringComparison.CurrentCultureIgnoreCase);
-                    if (index < 0) break;
+                    Match match = matches[i];
+                    if (!match.Success || match.Length == 0) continue;
                     var hit = new SearchHit();
                     hit.Path = path;
                     hit.Line = line;
-                    hit.Column = index;
-                    hit.Length = query.Length;
+                    hit.Column = match.Index;
+                    hit.Length = match.Length;
                     hit.RenderIndex = renderIndex;
-                    hit.Preview = MakeSearchPreview(lines[line], index, query.Length);
-                    searchHits.Add(hit);
-                    if (searchResults != null) searchResults.Items.Add(hit);
+                    hit.Preview = MakeSearchPreview(lines[line], match.Index, match.Length);
+                    target.Add(hit);
                     renderIndex++;
-                    start = index + Math.Max(1, query.Length);
                 }
             }
         }
@@ -3200,6 +5089,7 @@ namespace MDreader
         private void ToggleTheme()
         {
             darkMode = !darkMode;
+            SaveUserSettings();
             ApplyTheme();
             RenderAllNow();
             ApplyEditorHighlighting();
@@ -3262,14 +5152,14 @@ namespace MDreader
         {
             ApplyWindowChromeTheme();
             Color editorBg = darkMode ? Color.FromArgb(13, 17, 23) : Color.FromArgb(250, 251, 252);
-            Color editorText = darkMode ? Color.FromArgb(216, 222, 233) : Color.FromArgb(24, 32, 41);
-            Color outlineBg = darkMode ? Color.FromArgb(16, 23, 31) : Color.FromArgb(238, 242, 246);
-            Color outlineText = darkMode ? Color.FromArgb(216, 222, 233) : Color.FromArgb(31, 42, 55);
-            Color chrome = darkMode ? Color.FromArgb(11, 15, 20) : Color.FromArgb(245, 247, 250);
-            Color workspaceBg = darkMode ? Color.FromArgb(13, 17, 23) : Color.FromArgb(229, 235, 242);
+            Color editorText = darkMode ? Color.FromArgb(216, 224, 235) : Color.FromArgb(24, 32, 41);
+            Color outlineBg = darkMode ? Color.FromArgb(13, 19, 27) : Color.FromArgb(238, 242, 246);
+            Color outlineText = darkMode ? Color.FromArgb(222, 230, 240) : Color.FromArgb(31, 42, 55);
+            Color chrome = darkMode ? Color.FromArgb(8, 12, 17) : Color.FromArgb(245, 247, 250);
+            Color workspaceBg = darkMode ? Color.FromArgb(10, 14, 20) : Color.FromArgb(229, 235, 242);
             Color previewBg = darkMode ? Color.FromArgb(13, 17, 23) : Color.FromArgb(238, 242, 246);
-            Color splitter = darkMode ? Color.FromArgb(37, 47, 60) : Color.FromArgb(208, 216, 226);
-            Color border = darkMode ? Color.FromArgb(43, 54, 68) : Color.FromArgb(196, 207, 220);
+            Color splitter = darkMode ? Color.FromArgb(24, 34, 46) : Color.FromArgb(208, 216, 226);
+            Color border = darkMode ? Color.FromArgb(25, 36, 48) : Color.FromArgb(196, 207, 220);
             BackColor = workspaceBg;
             if (rootLayout != null) rootLayout.BackColor = workspaceBg;
             if (workspacePanel != null) workspacePanel.BackColor = workspaceBg;
@@ -3287,7 +5177,7 @@ namespace MDreader
             outline.BackColor = outlineBg;
             outline.ForeColor = outlineText;
 
-            if (MainMenuStrip != null) ApplyToolStripTheme(MainMenuStrip, chrome, outlineText, darkMode ? Color.FromArgb(22, 27, 34) : Color.White, border);
+            if (MainMenuStrip != null) ApplyToolStripTheme(MainMenuStrip, chrome, outlineText, darkMode ? Color.FromArgb(14, 20, 28) : Color.White, border);
             if (statusStrip != null)
             {
                 statusStrip.BackColor = chrome;
@@ -3299,7 +5189,16 @@ namespace MDreader
                 navigationTabs.BackColor = outlineBg;
                 navigationTabs.ForeColor = outlineText;
                 ThemedTabControl themedNavigation = navigationTabs as ThemedTabControl;
-                if (themedNavigation != null) themedNavigation.HeaderBackColor = outlineBg;
+                if (themedNavigation != null)
+                {
+                    themedNavigation.HeaderBackColor = outlineBg;
+                    themedNavigation.BorderColor = darkMode ? outlineBg : border;
+                    themedNavigation.SelectedBackColor = darkMode ? Color.FromArgb(18, 27, 38) : Color.White;
+                    themedNavigation.UnselectedBackColor = outlineBg;
+                    themedNavigation.SelectedForeColor = darkMode ? Color.FromArgb(235, 241, 248) : Color.FromArgb(24, 32, 41);
+                    themedNavigation.UnselectedForeColor = darkMode ? Color.FromArgb(142, 154, 170) : Color.FromArgb(74, 86, 101);
+                    themedNavigation.AccentColor = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
+                }
             }
             ApplyTabPageTheme(filesPage, outlineBg, outlineText);
             ApplyTabPageTheme(outlinePage, outlineBg, outlineText);
@@ -3309,7 +5208,16 @@ namespace MDreader
                 documentTabs.BackColor = chrome;
                 documentTabs.ForeColor = outlineText;
                 ThemedTabControl themedDocuments = documentTabs as ThemedTabControl;
-                if (themedDocuments != null) themedDocuments.HeaderBackColor = chrome;
+                if (themedDocuments != null)
+                {
+                    themedDocuments.HeaderBackColor = chrome;
+                    themedDocuments.BorderColor = darkMode ? chrome : border;
+                    themedDocuments.SelectedBackColor = darkMode ? Color.FromArgb(15, 22, 30) : Color.White;
+                    themedDocuments.UnselectedBackColor = darkMode ? Color.FromArgb(10, 15, 21) : Color.FromArgb(241, 244, 248);
+                    themedDocuments.SelectedForeColor = darkMode ? Color.FromArgb(232, 238, 246) : Color.FromArgb(24, 32, 41);
+                    themedDocuments.UnselectedForeColor = darkMode ? Color.FromArgb(142, 154, 170) : Color.FromArgb(74, 86, 101);
+                    themedDocuments.AccentColor = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
+                }
                 for (int i = 0; i < documentTabs.TabPages.Count; i++) ApplyTabPageTheme(documentTabs.TabPages[i], chrome, outlineText);
             }
             if (fileTree != null)
@@ -3327,16 +5235,28 @@ namespace MDreader
             {
                 searchBox.BackColor = editorBg;
                 searchBox.ForeColor = editorText;
-                searchBox.BorderStyle = BorderStyle.FixedSingle;
+                searchBox.BorderStyle = darkMode ? BorderStyle.None : BorderStyle.FixedSingle;
+            }
+            if (replaceBox != null)
+            {
+                replaceBox.BackColor = editorBg;
+                replaceBox.ForeColor = editorText;
+                replaceBox.BorderStyle = darkMode ? BorderStyle.None : BorderStyle.FixedSingle;
             }
             ApplyButtonTheme(searchButton, chrome, outlineText, border);
             ApplyButtonTheme(searchAllButton, chrome, outlineText, border);
+            ApplyButtonTheme(replaceButton, chrome, outlineText, border);
+            ApplyButtonTheme(replaceAllButton, chrome, outlineText, border);
+            ApplyCheckBoxTheme(searchCaseCheck, outlineBg, outlineText);
+            ApplyCheckBoxTheme(searchWholeWordCheck, outlineBg, outlineText);
+            ApplyCheckBoxTheme(searchRegexCheck, outlineBg, outlineText);
 
             outline.Invalidate();
             if (fileTree != null) fileTree.Invalidate();
             if (searchResults != null) searchResults.Invalidate();
             if (documentTabs != null) documentTabs.Invalidate();
             if (navigationTabs != null) navigationTabs.Invalidate();
+            if (darkModeMenuItem != null) darkModeMenuItem.Checked = darkMode;
         }
 
         private void ApplyTabPageTheme(TabPage page, Color back, Color fore)
@@ -3372,11 +5292,21 @@ namespace MDreader
             button.FlatAppearance.BorderColor = border;
         }
 
+        private void ApplyCheckBoxTheme(CheckBox checkBox, Color back, Color fore)
+        {
+            if (checkBox == null) return;
+            checkBox.UseVisualStyleBackColor = false;
+            checkBox.BackColor = back;
+            checkBox.ForeColor = fore;
+        }
+
         private void ApplyToolStripTheme(ToolStrip strip, Color back, Color fore, Color dropdownBack, Color border)
         {
             if (strip == null) return;
             strip.BackColor = back;
             strip.ForeColor = fore;
+            strip.RenderMode = ToolStripRenderMode.Professional;
+            strip.Renderer = new ToolStripProfessionalRenderer(new FlatToolStripColorTable(back, fore, dropdownBack, border));
             for (int i = 0; i < strip.Items.Count; i++)
             {
                 ToolStripItem item = strip.Items[i];
@@ -3427,19 +5357,25 @@ namespace MDreader
             var result = MessageBox.Show(this, "当前文件尚未保存，是否先保存？", "MDreader", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning);
             if (result == DialogResult.Cancel) return false;
             if (result == DialogResult.Yes) { Save(); return !dirty; }
+            DeleteDraftForDocument(activeDocument);
             dirty = false;
+            UpdateActiveDocumentState();
             return true;
         }
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
-            FlushDeferredDocumentWork();
             if (!ConfirmAllDocumentsSaved())
             {
                 e.Cancel = true;
                 return;
             }
+            FlushDeferredDocumentWork();
             SaveSession();
+            CancelWorkspaceSearch();
+            CancelFileTreeRefresh();
+            DisposeWorkspaceWatcher();
+            if (fileTreeRefreshTimer != null) fileTreeRefreshTimer.Stop();
             TryDeletePreviewFile();
         }
 
@@ -3567,11 +5503,33 @@ namespace MDreader
     public class ThemedTabControl : TabControl
     {
         public Color HeaderBackColor { get; set; }
+        public Color BorderColor { get; set; }
+        public Color SelectedBackColor { get; set; }
+        public Color UnselectedBackColor { get; set; }
+        public Color SelectedForeColor { get; set; }
+        public Color UnselectedForeColor { get; set; }
+        public Color AccentColor { get; set; }
+        public bool ShowCloseButton { get; set; }
+        public bool CenterTabText { get; set; }
+        public bool AccentOnTop { get; set; }
 
         public ThemedTabControl()
         {
             HeaderBackColor = Color.FromArgb(245, 247, 250);
+            BorderColor = Color.FromArgb(196, 207, 220);
+            SelectedBackColor = Color.White;
+            UnselectedBackColor = Color.FromArgb(241, 244, 248);
+            SelectedForeColor = Color.FromArgb(24, 32, 41);
+            UnselectedForeColor = Color.FromArgb(74, 86, 101);
+            AccentColor = Color.FromArgb(15, 118, 110);
+            TabStop = false;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            SetStyle(ControlStyles.Selectable, false);
+        }
+
+        protected override bool ShowFocusCues
+        {
+            get { return false; }
         }
 
         protected override void WndProc(ref Message m)
@@ -3582,23 +5540,136 @@ namespace MDreader
             try
             {
                 using (Graphics g = Graphics.FromHwnd(Handle))
-                using (var brush = new SolidBrush(HeaderBackColor))
+                using (var headerBrush = new SolidBrush(HeaderBackColor))
+                using (var borderPen = new Pen(BorderColor))
                 {
+                    g.FillRectangle(headerBrush, ClientRectangle);
                     if (TabCount == 0)
                     {
-                        g.FillRectangle(brush, ClientRectangle);
+                        g.DrawRectangle(borderPen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
                         return;
                     }
+
                     Rectangle first = GetTabRect(0);
                     Rectangle last = GetTabRect(TabCount - 1);
                     int headerBottom = Math.Min(Height, Math.Max(first.Bottom, last.Bottom) + 3);
-                    if (first.Top > 0) g.FillRectangle(brush, new Rectangle(0, 0, Width, first.Top));
-                    if (last.Right < Width) g.FillRectangle(brush, new Rectangle(last.Right, 0, Width - last.Right, headerBottom));
+                    Rectangle display = DisplayRectangle;
+                    if (display.Width > 0 && display.Height > 0)
+                    {
+                        using (var contentBrush = new SolidBrush(HeaderBackColor))
+                        {
+                            if (display.Top > headerBottom) g.FillRectangle(contentBrush, new Rectangle(0, headerBottom, Width, display.Top - headerBottom));
+                            if (display.Left > 0 && display.Top < Height) g.FillRectangle(contentBrush, new Rectangle(0, display.Top, display.Left, Height - display.Top));
+                            if (display.Right < Width && display.Top < Height) g.FillRectangle(contentBrush, new Rectangle(display.Right, display.Top, Width - display.Right, Height - display.Top));
+                            if (display.Bottom < Height) g.FillRectangle(contentBrush, new Rectangle(0, display.Bottom, Width, Height - display.Bottom));
+                            int cover = 3;
+                            g.FillRectangle(contentBrush, new Rectangle(display.Left, display.Top, display.Width, Math.Min(cover, display.Height)));
+                            g.FillRectangle(contentBrush, new Rectangle(display.Left, Math.Max(display.Top, display.Bottom - cover), display.Width, Math.Min(cover, display.Height)));
+                            g.FillRectangle(contentBrush, new Rectangle(display.Left, display.Top, Math.Min(cover, display.Width), display.Height));
+                            g.FillRectangle(contentBrush, new Rectangle(Math.Max(display.Left, display.Right - cover), display.Top, Math.Min(cover, display.Width), display.Height));
+                        }
+                    }
+
+                    for (int i = 0; i < TabCount; i++) DrawChromeTab(g, i);
+                    g.DrawLine(borderPen, 0, Math.Max(0, headerBottom - 1), Width, Math.Max(0, headerBottom - 1));
+                    g.DrawRectangle(borderPen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
                 }
             }
             catch
             {
             }
+        }
+
+        private void DrawChromeTab(Graphics g, int index)
+        {
+            Rectangle bounds = GetTabRect(index);
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            bool selected = index == SelectedIndex;
+            Rectangle clearRect = Rectangle.Inflate(bounds, 3, 3);
+            clearRect.Intersect(ClientRectangle);
+            using (var clearBrush = new SolidBrush(HeaderBackColor)) g.FillRectangle(clearBrush, clearRect);
+
+            Rectangle tabRect = Rectangle.Inflate(bounds, -2, -3);
+            if (tabRect.Height < 20) tabRect = new Rectangle(bounds.Left + 1, bounds.Top + 1, Math.Max(1, bounds.Width - 2), Math.Max(1, bounds.Height - 2));
+            Color back = selected ? SelectedBackColor : UnselectedBackColor;
+            Color fore = selected ? SelectedForeColor : UnselectedForeColor;
+            using (var backBrush = new SolidBrush(back)) g.FillRectangle(backBrush, tabRect);
+
+            if (selected)
+            {
+                if (AccentOnTop)
+                {
+                    using (var accentPen = new Pen(AccentColor, 2f)) g.DrawLine(accentPen, tabRect.Left + 8, tabRect.Top, tabRect.Right - 8, tabRect.Top);
+                }
+                else
+                {
+                    using (var accentPen = new Pen(AccentColor, 2f)) g.DrawLine(accentPen, tabRect.Left + 8, tabRect.Bottom - 2, tabRect.Right - 8, tabRect.Bottom - 2);
+                }
+            }
+
+            string text = TabPages[index].Text ?? string.Empty;
+            Rectangle textRect = tabRect;
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            if (ShowCloseButton)
+            {
+                textRect = new Rectangle(tabRect.Left + 10, tabRect.Top, Math.Max(10, tabRect.Width - 36), tabRect.Height);
+                flags |= TextFormatFlags.Left;
+            }
+            else
+            {
+                flags |= TextFormatFlags.HorizontalCenter;
+            }
+            TextRenderer.DrawText(g, text, Font, textRect, fore, flags);
+            if (ShowCloseButton)
+            {
+                Rectangle closeRect = GetCloseRect(bounds);
+                TextRenderer.DrawText(g, "×", Font, closeRect, fore, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        private Rectangle GetCloseRect(Rectangle bounds)
+        {
+            int size = 16;
+            int y = bounds.Top + Math.Max(2, (bounds.Height - size) / 2);
+            return new Rectangle(bounds.Right - 26, y, size, size);
+        }
+    }
+
+    public class FlatToolStripColorTable : ProfessionalColorTable
+    {
+        private readonly Color back;
+        private readonly Color selected;
+        private readonly Color border;
+
+        public FlatToolStripColorTable(Color back, Color fore, Color dropdownBack, Color border)
+        {
+            this.back = dropdownBack;
+            this.selected = Blend(dropdownBack, fore, 0.10f);
+            this.border = border;
+        }
+
+        public override Color ToolStripDropDownBackground { get { return back; } }
+        public override Color ImageMarginGradientBegin { get { return back; } }
+        public override Color ImageMarginGradientMiddle { get { return back; } }
+        public override Color ImageMarginGradientEnd { get { return back; } }
+        public override Color MenuBorder { get { return border; } }
+        public override Color MenuItemBorder { get { return border; } }
+        public override Color MenuItemSelected { get { return selected; } }
+        public override Color MenuItemSelectedGradientBegin { get { return selected; } }
+        public override Color MenuItemSelectedGradientEnd { get { return selected; } }
+        public override Color MenuItemPressedGradientBegin { get { return selected; } }
+        public override Color MenuItemPressedGradientMiddle { get { return selected; } }
+        public override Color MenuItemPressedGradientEnd { get { return selected; } }
+        public override Color SeparatorDark { get { return border; } }
+        public override Color SeparatorLight { get { return border; } }
+
+        private static Color Blend(Color a, Color b, float amount)
+        {
+            amount = Math.Max(0f, Math.Min(1f, amount));
+            int r = a.R + (int)((b.R - a.R) * amount);
+            int g = a.G + (int)((b.G - a.G) * amount);
+            int bl = a.B + (int)((b.B - a.B) * amount);
+            return Color.FromArgb(r, g, bl);
         }
     }
     public static class Prompt

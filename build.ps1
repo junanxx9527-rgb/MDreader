@@ -35,23 +35,128 @@ $references = @(
 $sources = @(
     (Join-Path $Root 'Program.cs'),
     (Join-Path $Root 'MainForm.cs'),
+    (Join-Path $Root 'BackupHistoryForm.cs'),
+    (Join-Path $Root 'BackupDiffBuilder.cs'),
+    (Join-Path $Root 'SavedFileBackupStore.cs'),
+    (Join-Path $Root 'MarkdownStyle.cs'),
+    (Join-Path $Root 'MarkdownTableMutation.cs'),
     (Join-Path $Root 'Markdown.cs'),
     (Join-Path $Root 'TableEditorForm.cs')
 )
 
+$scriptResources = @(
+    (Join-Path $Root 'Resources\preview.js'),
+    (Join-Path $Root 'Resources\copy-code.js')
+)
+
+$embeddedResources = @(
+    @{ Path = (Join-Path $Root 'Resources\preview.css'); Name = 'MDreader.Resources.preview.css' },
+    @{ Path = (Join-Path $Root 'Resources\preview.js'); Name = 'MDreader.Resources.preview.js' },
+    @{ Path = (Join-Path $Root 'Resources\copy-code.js'); Name = 'MDreader.Resources.copy-code.js' }
+)
+
+function Test-JavaScriptSyntax {
+    param([string[]]$Scripts)
+
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $node) {
+        Write-Warning 'Node.js not found; skipped preview JavaScript syntax check.'
+        return
+    }
+
+    foreach ($script in $Scripts) {
+        if (-not (Test-Path -LiteralPath $script)) { throw ('Missing JavaScript resource: ' + $script) }
+        & $node.Source --check $script
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+}
+
+Test-JavaScriptSyntax -Scripts $scriptResources
+
 $args = @('/nologo', '/target:winexe', ('/out:' + $Output), ('/win32manifest:' + (Join-Path $Root 'MDreader.manifest')))
 foreach ($ref in $references) { $args += ('/reference:' + $ref) }
+foreach ($resource in $embeddedResources) {
+    if (-not (Test-Path -LiteralPath $resource['Path'])) { throw ('Missing embedded resource: ' + $resource['Path']) }
+    $args += ('/resource:' + $resource['Path'] + ',' + $resource['Name'])
+}
 $args += $sources
 
 & $csc @args
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host ('Built ' + $Output)
 
-if ($SmokeTest) {
-    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) 'MDreader-MarkdownSmokeTest.exe'
-    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'Markdown.cs'), (Join-Path $Root 'tests\MarkdownSmokeTest.cs'))
+function Invoke-MarkdownTest {
+    param(
+        [string]$Name,
+        [string]$Source
+    )
+
+    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ($Name + '-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'Markdown.cs'), (Join-Path $Root $Source))
     & $csc @testArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $testOutput
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-BackupStoreTest {
+    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ('MDreader-SavedFileBackupStoreTest-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'SavedFileBackupStore.cs'), (Join-Path $Root 'tests\SavedFileBackupStoreTest.cs'))
+    & $csc @testArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $testOutput
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-MarkdownStyleTest {
+    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ('MDreader-MarkdownStyleApplierTest-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'MarkdownStyle.cs'), (Join-Path $Root 'tests\MarkdownStyleApplierTest.cs'))
+    & $csc @testArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $testOutput
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-BackupDiffBuilderTest {
+    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ('MDreader-BackupDiffBuilderTest-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'BackupDiffBuilder.cs'), (Join-Path $Root 'tests\BackupDiffBuilderTest.cs'))
+    & $csc @testArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $testOutput
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-MarkdownTableMutationTest {
+    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ('MDreader-MarkdownTableMutationTest-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'MarkdownTableMutation.cs'), (Join-Path $Root 'tests\MarkdownTableMutationTest.cs'))
+    & $csc @testArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $testOutput
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-PreviewTableContractTest {
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $node) {
+        Write-Warning 'Node.js not found; skipped preview table interaction contract test.'
+        return
+    }
+    & $node.Source (Join-Path $Root 'tests\PreviewTableContractTest.js')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-PersistencePolicyContractTest {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'tests\PersistencePolicyContractTest.ps1')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+if ($SmokeTest) {
+    Invoke-MarkdownTest -Name 'MDreader-MarkdownSmokeTest' -Source 'tests\MarkdownSmokeTest.cs'
+    Invoke-MarkdownTest -Name 'MDreader-MarkdownGoldenTest' -Source 'tests\MarkdownGoldenTest.cs'
+    Invoke-BackupStoreTest
+    Invoke-MarkdownStyleTest
+    Invoke-BackupDiffBuilderTest
+    Invoke-MarkdownTableMutationTest
+    Invoke-PreviewTableContractTest
+    Invoke-PersistencePolicyContractTest
 }
