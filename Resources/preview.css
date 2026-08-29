@@ -7,6 +7,7 @@ body {
 html {
     -ms-text-size-adjust: 100%;
     scrollbar-color: var(--line) var(--bg);
+    overflow-x: hidden;
 }
 
 body {
@@ -15,6 +16,7 @@ body {
     margin: 0;
     color: var(--text);
     background: var(--bg);
+    overflow-x: hidden;
 }
 
 body.md-mode-interactive {
@@ -43,12 +45,16 @@ body.md-mode-export {
 
 .page {
     box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
 }
 
 .md-mode-interactive .page {
     max-width: 980px;
     margin: 0 auto;
     padding: 42px 48px 86px;
+    user-select: text;
+    -webkit-user-select: text;
 }
 
 .md-mode-export .page {
@@ -77,17 +83,23 @@ body.md-mode-export {
     position: relative;
     box-sizing: border-box;
     cursor: text;
-    user-select: text;
-    -webkit-user-select: text;
     border-radius: 4px;
     padding: 0 6px;
     margin: 2px 0;
     min-height: var(--line-body);
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
 }
 
 .md-edit-unit * {
-    user-select: text;
-    -webkit-user-select: text;
+    min-width: 0;
+}
+
+.md-selection-source {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 .md-edit-unit:hover,
@@ -162,6 +174,8 @@ body.md-mode-export {
     min-height: var(--line-body);
     tab-size: 4;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 .md-line-editor::selection {
@@ -194,6 +208,59 @@ body.md-mode-export {
     color: var(--text);
 }
 
+.md-code-editor-shell {
+    position: relative;
+    width: 100%;
+    min-height: var(--line-body);
+    overflow: hidden;
+}
+
+.md-code-editor-highlight,
+.md-code-editor-shell .md-source-codeblock {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font: var(--font-block-editor)/1.65 Consolas, 'Cascadia Mono', 'Microsoft YaHei UI', monospace;
+    tab-size: 4;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+}
+
+.md-code-editor-highlight {
+    z-index: 0;
+    pointer-events: none;
+    color: var(--text);
+    background: transparent;
+    overflow: hidden;
+}
+
+.md-code-editor-shell .md-source-codeblock {
+    z-index: 1;
+    background: transparent;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    caret-color: var(--accent);
+    overflow: hidden;
+}
+
+.md-code-editor-shell .md-source-codeblock::selection {
+    background: var(--editor-selection);
+    -webkit-text-fill-color: transparent;
+}
+
+.hl-fence {
+    color: var(--muted);
+}
+
+.hl-operator {
+    color: var(--hl-keyword);
+}
+
 .md-kind-quote.editing {
     border-left: 4px solid var(--accent);
     background: var(--code);
@@ -224,6 +291,16 @@ h6 {
     font-weight: 700;
     line-height: 1.36;
     color: var(--text);
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+
+p,
+li,
+blockquote,
+a,
+code {
+    overflow-wrap: anywhere;
     word-break: break-word;
 }
 
@@ -280,6 +357,26 @@ a {
 
 a:hover {
     text-decoration: underline;
+}
+
+.wiki-link {
+    color: var(--accent);
+    cursor: pointer;
+    font-weight: 560;
+    text-decoration-line: underline;
+    text-decoration-style: dotted;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 4px;
+    border-radius: 4px;
+    transition: color 120ms ease, background-color 120ms ease;
+}
+
+.wiki-link:hover,
+.wiki-link:focus-visible {
+    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    outline: none;
+    text-decoration-style: solid;
 }
 
 blockquote {
@@ -467,12 +564,16 @@ ol {
     border-radius: 0;
     margin: 0;
     padding: 18px 20px;
-    overflow: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
     line-height: 1.65;
     tab-size: 4;
     color: var(--code-ink);
     font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
     font-size: var(--font-code);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 pre {
@@ -480,10 +581,14 @@ pre {
     border: 1px solid rgba(148, 163, 184, .28);
     border-radius: 8px;
     padding: 18px 20px;
-    overflow: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
     line-height: 1.65;
     tab-size: 4;
     color: var(--code-ink);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 .md-mode-interactive pre {
@@ -565,8 +670,71 @@ pre code {
     margin: 15px 0 0;
 }
 
-.table-wrap {
+.html-block {
+    max-width: 100%;
     overflow-x: auto;
+}
+
+.html-block iframe,
+.external-embed-frame {
+    display: block;
+    width: 100%;
+    min-height: 420px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+}
+
+.html-block audio,
+.html-block video,
+.external-embed audio,
+.external-embed video {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+}
+
+.external-embed {
+    width: 100%;
+    margin: 8px 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--code);
+}
+
+.external-video .external-embed-frame {
+    min-height: 0;
+    aspect-ratio: 16 / 9;
+}
+
+.external-social .external-embed-frame {
+    min-height: 540px;
+}
+
+.external-document .external-embed-frame {
+    min-height: 680px;
+}
+
+.external-embed-link {
+    display: block;
+    padding: 7px 12px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: var(--font-small);
+    text-align: right;
+}
+
+.html-block svg,
+.html-block math {
+    max-width: 100%;
+}
+
+.table-wrap {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: hidden;
     overflow-y: hidden;
     background: var(--panel);
     border: 1px solid var(--line);
@@ -608,12 +776,14 @@ table {
     border-spacing: 0;
     width: 100%;
     min-width: 100%;
+    max-width: 100%;
+    table-layout: fixed;
     font-size: var(--font-table);
     line-height: 1.55;
 }
 
 .md-mode-interactive table {
-    min-width: max-content;
+    min-width: 0;
 }
 
 thead {
@@ -629,6 +799,9 @@ td {
     text-align: left;
     vertical-align: top;
     background-clip: padding-box;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 th {
@@ -663,7 +836,7 @@ td:last-child {
 
 .md-kind-table th[contenteditable="true"],
 .md-kind-table td[contenteditable="true"] {
-    min-width: 72px;
+    min-width: 0;
     cursor: text;
     white-space: pre-wrap;
 }

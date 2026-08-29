@@ -8,6 +8,7 @@
     const activeSearchHit = Number.isFinite(Number(config.activeSearchHit)) ? Number(config.activeSearchHit) : -1;
     const autoScrollSearchHit = !!config.autoScrollSearchHit;
     const previewScrollKey = config.previewScrollKey || "";
+    const pendingSelectAllKey = "mdreader-select-all:" + (previewScrollKey || "preview");
     const autoPairing = config.autoPairing !== false;
     const pendingEditBlockId = Number.isFinite(Number(config.pendingEditBlockId)) ? Number(config.pendingEditBlockId) : -1;
     const pendingEditStartLine = Number.isFinite(Number(config.pendingEditStartLine)) ? Number(config.pendingEditStartLine) : -1;
@@ -17,6 +18,8 @@
     let finishing = false;
     let pendingSwitchUnit = null;
     let pointerIntent = null;
+    let editorSelectionIntent = null;
+    let crossBlockSelectionIntent = null;
     let restoreScrollUntil = Date.now() + 2200;
     let suppressScrollMark = false;
     let userMovedScroll = false;
@@ -121,7 +124,7 @@
     function eventCanOpenEditor(event) {
         const target = event.target;
         if (!target || !target.closest) return false;
-        if (target.closest("textarea,.copy-code,.image-lightbox,.md-table-plus,.md-table-resizer,.md-table-move-handle,.md-table-move-indicator,a") || target.closest(".md-kind-table th,.md-kind-table td") || target.tagName === "IMG") return false;
+        if (target.closest("textarea,.copy-code,.image-lightbox,.md-table-plus,.md-table-resizer,.md-table-move-handle,.md-table-move-indicator,a,iframe,audio,video,button,input,select") || target.closest(".md-kind-table th,.md-kind-table td") || target.tagName === "IMG") return false;
         return true;
     }
 
@@ -170,6 +173,110 @@
             if (hasTextSelection()) return;
             openUnit(intent.unit, { x: event.clientX || intent.x, y: event.clientY || intent.y });
         }, 0);
+    }
+
+    function caretPointFromViewport(x, y) {
+        if (document.caretPositionFromPoint) {
+            const position = document.caretPositionFromPoint(x, y);
+            if (position) return { node: position.offsetNode, offset: position.offset };
+        }
+        if (document.caretRangeFromPoint) {
+            const range = document.caretRangeFromPoint(x, y);
+            if (range) return { node: range.startContainer, offset: range.startOffset };
+        }
+        return null;
+    }
+
+    function setSelectionFromPoints(startX, startY, endX, endY) {
+        const start = caretPointFromViewport(startX, startY);
+        const end = caretPointFromViewport(endX, endY);
+        const selection = window.getSelection ? window.getSelection() : null;
+        const page = document.querySelector(".page");
+        if (!start || !end || !selection || !page || !page.contains(start.node) || !page.contains(end.node)) return false;
+        selection.removeAllRanges();
+        if (selection.setBaseAndExtent) {
+            selection.setBaseAndExtent(start.node, start.offset, end.node, end.offset);
+        } else {
+            const range = document.createRange();
+            range.setStart(start.node, start.offset);
+            range.setEnd(end.node, end.offset);
+            selection.addRange(range);
+        }
+        return !selection.isCollapsed;
+    }
+
+    function beginEditorSelectionIntent(event) {
+        if (event.button !== 0) return;
+        const textarea = event.currentTarget;
+        const unit = textarea ? textarea.closest(".md-edit-unit") : null;
+        if (!textarea || !unit) return;
+        editorSelectionIntent = {
+            unit: unit,
+            textarea: textarea,
+            pointerId: event.pointerId,
+            x: event.clientX || 0,
+            y: event.clientY || 0,
+            renderedHtml: textarea.__renderedHtml || "",
+            renderedSource: textarea.__renderedSource || ""
+        };
+    }
+
+    function restoreEditingUnitForSelection(intent) {
+        const unit = intent ? intent.unit : null;
+        const textarea = intent ? intent.textarea : null;
+        if (!unit || !textarea || !unit.isConnected || !textarea.isConnected) return false;
+        const id = textarea.getAttribute("data-block-id") || unit.getAttribute("data-block-id") || "-1";
+        const value = textarea.value || "";
+        clearTimeout(autosyncTimer);
+        mdSources[id] = value;
+        send("autosync", id, value);
+        activeUnit = null;
+        pendingSwitchUnit = null;
+        finishing = false;
+        unit.classList.remove("editing", "render-pending");
+        unit.style.minHeight = "";
+        unit.removeAttribute("data-edit-min-height");
+        unit.innerHTML = "";
+        if (value === intent.renderedSource && intent.renderedHtml) {
+            unit.innerHTML = intent.renderedHtml;
+        } else {
+            const source = document.createElement("div");
+            source.className = "md-selection-source";
+            source.textContent = value;
+            unit.appendChild(source);
+        }
+        setupInteractiveTables();
+        return true;
+    }
+
+    function updateEditorSelectionIntent(event) {
+        if (crossBlockSelectionIntent) {
+            setSelectionFromPoints(crossBlockSelectionIntent.x, crossBlockSelectionIntent.y, event.clientX || 0, event.clientY || 0);
+            return;
+        }
+        const intent = editorSelectionIntent;
+        if (!intent || event.pointerId !== intent.pointerId) return;
+        const dx = Math.abs((event.clientX || 0) - intent.x);
+        const dy = Math.abs((event.clientY || 0) - intent.y);
+        if (dx <= 3 && dy <= 3) return;
+        const rect = intent.textarea.getBoundingClientRect();
+        const outside = event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+        if (!outside || !restoreEditingUnitForSelection(intent)) return;
+        const page = document.querySelector(".page");
+        try { if (page) page.setPointerCapture(event.pointerId); } catch (e) { }
+        crossBlockSelectionIntent = { pointerId: event.pointerId, x: intent.x, y: intent.y };
+        editorSelectionIntent = null;
+        setSelectionFromPoints(crossBlockSelectionIntent.x, crossBlockSelectionIntent.y, event.clientX || 0, event.clientY || 0);
+        event.preventDefault();
+    }
+
+    function finishEditorSelectionIntent(event) {
+        editorSelectionIntent = null;
+        if (!crossBlockSelectionIntent || event.pointerId !== crossBlockSelectionIntent.pointerId) return;
+        setSelectionFromPoints(crossBlockSelectionIntent.x, crossBlockSelectionIntent.y, event.clientX || 0, event.clientY || 0);
+        const page = document.querySelector(".page");
+        try { if (page) page.releasePointerCapture(event.pointerId); } catch (e) { }
+        crossBlockSelectionIntent = null;
     }
 
     function programmaticScrollTo(x, y) {
@@ -1153,7 +1260,9 @@
     }    function fit(textarea) {
         textarea.style.height = "auto";
         const minHeight = parseFloat(getComputedStyle(textarea).minHeight) || 28;
-        textarea.style.height = Math.max(minHeight, textarea.scrollHeight + 2) + "px";
+        const height = Math.max(minHeight, textarea.scrollHeight + 2);
+        textarea.style.height = height + "px";
+        if (textarea.__codeShell) textarea.__codeShell.style.height = height + "px";
     }
 
     function queueSync(id, textarea) {
@@ -1212,6 +1321,182 @@
         return "md-line-editor md-source-" + kind;
     }
 
+    const codeLanguageAliases = {
+        "c++": "cpp", "cc": "cpp", "cxx": "cpp", "h": "c", "hpp": "cpp",
+        "c#": "csharp", "cs": "csharp", "js": "javascript", "jsx": "javascript",
+        "ts": "typescript", "tsx": "typescript", "py": "python", "rb": "ruby",
+        "golang": "go", "rs": "rust", "sh": "bash", "shell": "bash", "zsh": "bash",
+        "ps": "powershell", "ps1": "powershell", "yml": "yaml", "htm": "html",
+        "xml": "html", "md": "markdown"
+    };
+
+    const codeLanguageRules = {
+        c: { line: "//", block: true, preprocessor: true, keywords: "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool", constants: "NULL true false" },
+        cpp: { line: "//", block: true, preprocessor: true, keywords: "alignas alignof asm auto bool break case catch char class concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern float for friend goto if inline int long mutable namespace new noexcept nullptr operator private protected public register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template this thread_local throw try typedef typeid typename union unsigned using virtual void volatile wchar_t while", constants: "nullptr true false NULL", builtins: "std string vector map set unordered_map unique_ptr shared_ptr cout cin cerr endl size_t" },
+        java: { line: "//", block: true, keywords: "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while record sealed permits var", constants: "true false null", builtins: "String System Integer Long Double Boolean Object List Map Set Optional" },
+        csharp: { line: "//", block: true, preprocessor: true, keywords: "abstract as async await base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern finally fixed float for foreach if implicit in int interface internal is lock long namespace new object operator out override params private protected public readonly record ref return sbyte sealed short sizeof stackalloc static string struct switch this throw try typeof uint ulong unchecked unsafe ushort using var virtual void volatile while yield", constants: "true false null", builtins: "Console String DateTime List Dictionary Task IEnumerable" },
+        javascript: { line: "//", block: true, keywords: "async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield", constants: "true false null undefined NaN Infinity", builtins: "Array Boolean Date Error JSON Map Math Number Object Promise RegExp Set String console document window" },
+        typescript: { line: "//", block: true, keywords: "abstract any as asserts async await bigint boolean break case catch class const constructor continue debugger declare default delete do else enum export extends finally for from function get if implements import in infer instanceof interface is keyof let namespace never new number object of private protected public readonly return set static string super switch symbol this throw true try type typeof unique unknown var void while yield", constants: "true false null undefined NaN Infinity", builtins: "Array Date Error Map Promise Record Set String" },
+        python: { line: "#", keywords: "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case", constants: "True False None NotImplemented Ellipsis", builtins: "abs all any bool dict enumerate filter float input int len list map max min next object open print range reversed set sorted str sum super tuple type zip" },
+        go: { line: "//", block: true, keywords: "break default func interface select case defer go map struct chan else goto package switch const fallthrough if range type continue for import return var", constants: "true false nil iota", builtins: "append cap close complex copy delete imag len make new panic print println real recover string int int64 float64 byte rune error" },
+        rust: { line: "//", block: true, keywords: "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while", constants: "true false None Some Ok Err", builtins: "Box Option Result String Vec println print format panic" },
+        ruby: { line: "#", keywords: "alias and begin break case class def defined do else elsif end ensure for if in module next not or redo rescue retry return self super then undef unless until when while yield", constants: "true false nil", builtins: "Array Hash Integer String puts print require attr_reader attr_writer" },
+        bash: { line: "#", keywords: "case do done elif else esac fi for function if in select then time until while", constants: "true false", builtins: "cd echo eval exec exit export printf read set shift source test trap unset" },
+        powershell: { line: "#", keywords: "begin break catch class continue data do dynamicparam else elseif end exit filter finally for foreach from function if in param process return switch throw trap try until using var while", constants: "$true $false $null", builtins: "Write-Host Write-Output Get-ChildItem Get-Content Set-Content Where-Object ForEach-Object" },
+        sql: { line: "--", block: true, caseInsensitive: true, keywords: "add all alter and any as asc backup between by case check column constraint create database default delete desc distinct drop else end exists foreign from full group having in index inner insert into is join key left like limit not null or order outer primary procedure right select set table top truncate union unique update values view when where with", constants: "null true false", builtins: "avg count max min sum coalesce lower upper substring now" },
+        json: { property: true, keywords: "", constants: "true false null" },
+        css: { block: true, property: true, keywords: "important inherit initial revert unset none auto block inline flex grid absolute relative fixed sticky solid dashed transparent", constants: "" },
+        yaml: { line: "#", property: true, keywords: "", constants: "true false null yes no on off" },
+        markdown: { keywords: "", constants: "" },
+        plain: { keywords: "", constants: "" }
+    };
+
+    function escapeCodeHtml(value) {
+        return String(value || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function codeLanguageFromSource(source) {
+        const first = String(source || "").replace(/\r\n?/g, "\n").split("\n", 1)[0].trim();
+        const match = /^```\s*([^\s`]*)/.exec(first);
+        const raw = match && match[1] ? match[1].toLowerCase() : "plain";
+        return codeLanguageAliases[raw] || raw || "plain";
+    }
+
+    function codeWordSet(value, caseInsensitive) {
+        const result = Object.create(null);
+        String(value || "").split(/\s+/).forEach(function (word) {
+            if (word) result[caseInsensitive ? word.toLowerCase() : word] = true;
+        });
+        return result;
+    }
+
+    function highlightMarkupCode(source) {
+        let output = "";
+        let last = 0;
+        const tokenPattern = /<!--[\s\S]*?-->|<\/?[A-Za-z][^>]*>/g;
+        let match;
+        while ((match = tokenPattern.exec(source)) !== null) {
+            output += escapeCodeHtml(source.slice(last, match.index));
+            const token = match[0];
+            if (token.indexOf("<!--") === 0) {
+                output += '<span class="hl-comment">' + escapeCodeHtml(token) + '</span>';
+            } else {
+                const name = /^(<\/?\s*)([A-Za-z][\w:-]*)/.exec(token);
+                if (!name) {
+                    output += escapeCodeHtml(token);
+                } else {
+                    output += escapeCodeHtml(name[1]) + '<span class="hl-keyword">' + escapeCodeHtml(name[2]) + '</span>';
+                    const rest = token.slice(name[0].length);
+                    let restLast = 0;
+                    const attributePattern = /("[^"]*"|'[^']*'|[A-Za-z_:][\w:.-]*(?=\s*=))/g;
+                    let attribute;
+                    while ((attribute = attributePattern.exec(rest)) !== null) {
+                        output += escapeCodeHtml(rest.slice(restLast, attribute.index));
+                        const css = attribute[0].charAt(0) === '"' || attribute[0].charAt(0) === "'" ? "hl-string" : "hl-function";
+                        output += '<span class="' + css + '">' + escapeCodeHtml(attribute[0]) + '</span>';
+                        restLast = attribute.index + attribute[0].length;
+                    }
+                    output += escapeCodeHtml(rest.slice(restLast));
+                }
+            }
+            last = match.index + token.length;
+        }
+        return output + escapeCodeHtml(source.slice(last));
+    }
+
+    function highlightCodeText(source, language) {
+        const normalized = codeLanguageAliases[language] || language;
+        if (normalized === "html") return highlightMarkupCode(source);
+        const rules = codeLanguageRules[normalized] || codeLanguageRules.plain;
+        const insensitive = !!rules.caseInsensitive;
+        const keywords = codeWordSet(rules.keywords, insensitive);
+        const constants = codeWordSet(rules.constants, insensitive);
+        const builtins = codeWordSet(rules.builtins, insensitive);
+        let output = "";
+        let i = 0;
+        while (i < source.length) {
+            const rest = source.slice(i);
+            const ch = source.charAt(i);
+            if (rules.line && rest.indexOf(rules.line) === 0) {
+                const end = source.indexOf("\n", i);
+                const stop = end < 0 ? source.length : end;
+                output += '<span class="hl-comment">' + escapeCodeHtml(source.slice(i, stop)) + '</span>';
+                i = stop;
+                continue;
+            }
+            if (rules.block && rest.indexOf("/*") === 0) {
+                const found = source.indexOf("*/", i + 2);
+                const stop = found < 0 ? source.length : found + 2;
+                output += '<span class="hl-comment">' + escapeCodeHtml(source.slice(i, stop)) + '</span>';
+                i = stop;
+                continue;
+            }
+            if (rules.preprocessor && source.slice(source.lastIndexOf("\n", Math.max(0, i - 1)) + 1, i).trim().length === 0 && ch === "#") {
+                const end = source.indexOf("\n", i);
+                const stop = end < 0 ? source.length : end;
+                output += '<span class="hl-decorator">' + escapeCodeHtml(source.slice(i, stop)) + '</span>';
+                i = stop;
+                continue;
+            }
+            if (ch === '"' || ch === "'" || ch === "`") {
+                let end = i + 1;
+                while (end < source.length) {
+                    if (source.charAt(end) === "\\") { end += 2; continue; }
+                    if (source.charAt(end) === ch) { end++; break; }
+                    end++;
+                }
+                const stringCss = rules.property && /^\s*:/.test(source.slice(end)) ? "hl-function" : "hl-string";
+                output += '<span class="' + stringCss + '">' + escapeCodeHtml(source.slice(i, end)) + '</span>';
+                i = end;
+                continue;
+            }
+            if (/\d/.test(ch)) {
+                const match = /^(?:0[xbo][\da-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i.exec(rest);
+                const value = match ? match[0] : ch;
+                output += '<span class="hl-number">' + escapeCodeHtml(value) + '</span>';
+                i += value.length;
+                continue;
+            }
+            if (/[A-Za-z_$]/.test(ch)) {
+                const match = /^[A-Za-z_$][\w$-]*/.exec(rest);
+                const value = match ? match[0] : ch;
+                const lookup = insensitive ? value.toLowerCase() : value;
+                let css = keywords[lookup] ? "hl-keyword" : constants[lookup] ? "hl-constant" : builtins[lookup] ? "hl-builtin" : "";
+                if (!css && (rules.property && /^\s*:/.test(source.slice(i + value.length)) || /^\s*\(/.test(source.slice(i + value.length)))) css = "hl-function";
+                output += css ? '<span class="' + css + '">' + escapeCodeHtml(value) + '</span>' : escapeCodeHtml(value);
+                i += value.length;
+                continue;
+            }
+            if (/[+\-*\/%=&|!<>^~?:]/.test(ch)) {
+                const match = /^[+\-*\/%=&|!<>^~?:]+/.exec(rest);
+                const value = match ? match[0] : ch;
+                output += '<span class="hl-operator">' + escapeCodeHtml(value) + '</span>';
+                i += value.length;
+                continue;
+            }
+            output += escapeCodeHtml(ch);
+            i++;
+        }
+        return output;
+    }
+
+    function highlightCodeEditorSource(source) {
+        const normalized = String(source || "").replace(/\r\n?/g, "\n");
+        const lines = normalized.split("\n");
+        const language = codeLanguageFromSource(normalized);
+        const first = '<span class="hl-fence">' + escapeCodeHtml(lines[0] || "") + '</span>';
+        if (lines.length === 1) return first;
+        const hasClosingFence = /^\s*```/.test(lines[lines.length - 1]);
+        const bodyEnd = hasClosingFence ? lines.length - 1 : lines.length;
+        const body = highlightCodeText(lines.slice(1, bodyEnd).join("\n"), language);
+        return first + "\n" + body + (hasClosingFence ? "\n" + '<span class="hl-fence">' + escapeCodeHtml(lines[lines.length - 1]) + '</span>' : "");
+    }
+
+    function refreshCodeHighlight(textarea) {
+        if (!textarea || !textarea.__codeHighlight) return;
+        textarea.__codeHighlight.innerHTML = highlightCodeEditorSource(textarea.value) + "\n";
+    }
+
     function setUnitKind(unit, kind) {
         if (!unit || !kind) return;
         const oldKind = unit.getAttribute("data-kind") || "paragraph";
@@ -1243,6 +1528,7 @@
         if (!textarea) return;
         const id = textarea.getAttribute("data-block-id");
         mdSources[id] = textarea.value;
+        refreshCodeHighlight(textarea);
         fit(textarea);
         queueSync(id, textarea);
     }
@@ -1376,20 +1662,71 @@
         return !!activeTextarea();
     };
 
+    function selectRenderedDocument() {
+        const root = document.querySelector(".page") || document.body;
+        const selection = window.getSelection ? window.getSelection() : null;
+        if (!root || !selection || !document.createRange) return false;
+        const range = document.createRange();
+        range.selectNodeContents(root);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return !selection.isCollapsed;
+    }
+
+    function storePendingDocumentSelectAll() {
+        if (!window.sessionStorage) return;
+        try {
+            sessionStorage.setItem(pendingSelectAllKey, "1");
+        } catch (e) {
+        }
+    }
+
+    function takePendingDocumentSelectAll() {
+        if (!window.sessionStorage) return false;
+        try {
+            const requested = sessionStorage.getItem(pendingSelectAllKey) === "1";
+            sessionStorage.removeItem(pendingSelectAllKey);
+            return requested;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function requestSelectWholeDocument() {
+        const textarea = activeTextarea();
+        if (textarea) {
+            storePendingDocumentSelectAll();
+            finishUnit(textarea.getAttribute("data-block-id") || "-1", textarea, "finish");
+            return true;
+        }
+        if (activeTableCell) {
+            storePendingDocumentSelectAll();
+            if (finishTableCellEdit(true)) return true;
+            takePendingDocumentSelectAll();
+        }
+        return selectRenderedDocument();
+    }
+
+    function restorePendingDocumentSelectAll() {
+        if (!takePendingDocumentSelectAll()) return;
+        requestAnimationFrame(selectRenderedDocument);
+        setTimeout(selectRenderedDocument, 100);
+    }
+
     window.MDreaderRunEditorCommand = function (command, value) {
         const textarea = activeTextarea();
+        if (command === "selectAll") return requestSelectWholeDocument();
         if (!textarea) return false;
         textarea.focus();
         switch (command) {
             case "undo":
                 return runTextareaNativeCommand(textarea, "undo");
+            case "redo":
+                return runTextareaNativeCommand(textarea, "redo");
             case "cut":
                 return runTextareaNativeCommand(textarea, "cut");
             case "copy":
                 return runTextareaNativeCommand(textarea, "copy");
-            case "selectAll":
-                textarea.select();
-                return true;
             case "pasteText":
                 replaceSelection(textarea, value || "", null, 0);
                 return true;
@@ -1403,33 +1740,122 @@
         }
     };
 
-    function handleAutoPairing(event, textarea, id) {
-        if (!autoPairing || event.ctrlKey || event.altKey || event.metaKey || event.key.length !== 1) return false;
-        const pairs = { "(": ")", "[": "]", "{": "}", "`": "`", "$": "$" };
+    function isCodeEditingUnit(unit) {
+        return !!unit && (unit.getAttribute("data-kind") || "") === "codeblock" && unit.classList.contains("editing");
+    }
+
+    function isCodeBodySelection(textarea) {
+        if (!textarea) return false;
+        const value = String(textarea.value || "");
+        const firstLineEnd = value.indexOf("\n");
+        if (firstLineEnd < 0 || textarea.selectionStart <= firstLineEnd) return false;
+        const lastLineStart = value.lastIndexOf("\n") + 1;
+        const lastLine = value.slice(lastLineStart).trimStart();
+        const bodyEnd = lastLine.indexOf("```") === 0 ? lastLineStart : value.length + 1;
+        return textarea.selectionEnd < bodyEnd;
+    }
+
+    function isEscapedCodePosition(value, position) {
+        let slashes = 0;
+        for (let i = Math.max(0, position - 1); i >= 0 && value.charAt(i) === "\\"; i--) slashes++;
+        return slashes % 2 === 1;
+    }
+
+    function handleAutoPairing(event, textarea, id, unit) {
+        if (!isCodeEditingUnit(unit) || !isCodeBodySelection(textarea) || !autoPairing || event.ctrlKey || event.altKey || event.metaKey || event.key.length !== 1) return false;
+        const pairs = { "(": ")", "[": "]", "{": "}", "`": "`" };
         pairs[String.fromCharCode(34)] = String.fromCharCode(34);
         pairs[String.fromCharCode(39)] = String.fromCharCode(39);
         const close = pairs[event.key];
-        if (close) {
-            event.preventDefault();
-            const start = textarea.selectionStart;
-            const end = textarea.selectionEnd;
-            const selected = textarea.value.slice(start, end);
-            textarea.value = textarea.value.slice(0, start) + event.key + selected + close + textarea.value.slice(end);
-            const pos = start + 1 + selected.length;
-            textarea.setSelectionRange(pos, pos);
-            mdSources[id] = textarea.value;
-            fit(textarea);
-            queueSync(id, textarea);
-            return true;
-        }
-
-        const closers = ")]}" + String.fromCharCode(34) + String.fromCharCode(39) + "`$";
+        const closers = ")]}" + String.fromCharCode(34) + String.fromCharCode(39) + "`";
         if (closers.indexOf(event.key) >= 0 && textarea.selectionStart === textarea.selectionEnd && textarea.value.charAt(textarea.selectionStart) === event.key) {
             event.preventDefault();
             textarea.setSelectionRange(textarea.selectionStart + 1, textarea.selectionStart + 1);
             return true;
         }
+        if (close) {
+            const start = textarea.selectionStart;
+            if ((event.key === String.fromCharCode(34) || event.key === String.fromCharCode(39)) && isEscapedCodePosition(textarea.value, start)) return false;
+            event.preventDefault();
+            const end = textarea.selectionEnd;
+            const selected = textarea.value.slice(start, end);
+            textarea.value = textarea.value.slice(0, start) + event.key + selected + close + textarea.value.slice(end);
+            if (selected.length > 0) textarea.setSelectionRange(start + 1, start + 1 + selected.length);
+            else textarea.setSelectionRange(start + 1, start + 1);
+            mdSources[id] = textarea.value;
+            refreshCodeHighlight(textarea);
+            fit(textarea);
+            queueSync(id, textarea);
+            return true;
+        }
         return false;
+    }
+
+    function deletePairedSymbols(event, textarea, unit) {
+        if (!isCodeEditingUnit(unit) || !isCodeBodySelection(textarea) || !autoPairing || event.key !== "Backspace" || textarea.selectionStart !== textarea.selectionEnd) return false;
+        const pos = textarea.selectionStart;
+        if (pos <= 0 || pos >= textarea.value.length) return false;
+        const pairs = { "(": ")", "[": "]", "{": "}", "`": "`" };
+        pairs[String.fromCharCode(34)] = String.fromCharCode(34);
+        pairs[String.fromCharCode(39)] = String.fromCharCode(39);
+        if (pairs[textarea.value.charAt(pos - 1)] !== textarea.value.charAt(pos) || isEscapedCodePosition(textarea.value, pos - 1)) return false;
+        event.preventDefault();
+        textarea.value = textarea.value.slice(0, pos - 1) + textarea.value.slice(pos + 1);
+        textarea.setSelectionRange(pos - 1, pos - 1);
+        syncTextarea(textarea);
+        return true;
+    }
+
+    function indentTextareaSelection(textarea, outdent) {
+        const value = textarea.value;
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+        if (start === end && !outdent) {
+            const column = start - lineStart;
+            const spaces = 4 - (column % 4 || 0);
+            replaceSelection(textarea, " ".repeat(spaces), spaces, 0);
+            return;
+        }
+        const selectedEnd = end > start && value.charAt(end - 1) === "\n" ? end - 1 : end;
+        const lineEndMarker = value.indexOf("\n", selectedEnd);
+        const lineEnd = lineEndMarker < 0 ? value.length : lineEndMarker;
+        const original = value.slice(lineStart, lineEnd);
+        const lines = original.split("\n");
+        let removedFirst = 0;
+        let delta = 0;
+        const changed = lines.map(function (line, index) {
+            if (!outdent) { delta += 4; return "    " + line; }
+            const match = /^(?: {1,4}|\t)/.exec(line);
+            const count = match ? match[0].length : 0;
+            if (index === 0) removedFirst = count;
+            delta -= count;
+            return line.slice(count);
+        }).join("\n");
+        textarea.value = value.slice(0, lineStart) + changed + value.slice(lineEnd);
+        const nextStart = outdent ? Math.max(lineStart, start - removedFirst) : start + 4;
+        textarea.setSelectionRange(nextStart, Math.max(nextStart, end + delta));
+        syncTextarea(textarea);
+    }
+
+    function insertCodeNewline(textarea) {
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        const value = textarea.value;
+        const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+        const beforeCaret = value.slice(lineStart, start);
+        const indent = (/^[\t ]*/.exec(beforeCaret) || [""])[0];
+        const before = value.charAt(start - 1);
+        const after = value.charAt(end);
+        const matchingClose = { "{": "}", "[": "]", "(": ")" };
+        if (matchingClose[before] === after) {
+            const insertion = "\n" + indent + "    \n" + indent;
+            replaceSelection(textarea, insertion, indent.length + 5, 0);
+            return;
+        }
+        const extra = /(?:\{|\[|\(|:)\s*$/.test(beforeCaret) ? "    " : "";
+        const insertion = "\n" + indent + extra;
+        replaceSelection(textarea, insertion, insertion.length, 0);
     }
 
     function textOffsetFromPoint(unit, x, y) {
@@ -1564,6 +1990,7 @@
         const beforeHeight = Math.ceil(rect.height);
         const id = unit.getAttribute("data-block-id");
         const source = mdSources[id] || "";
+        const renderedHtml = unit.innerHTML;
         const initialCaret = caretOffsetFromInput(unit, caretPoint, source);
 
         activeUnit = unit;
@@ -1575,6 +2002,16 @@
         }
         unit.textContent = "";
 
+        const isCodeEditor = (unit.getAttribute("data-kind") || "") === "codeblock";
+        const codeShell = isCodeEditor ? document.createElement("div") : null;
+        const codeHighlight = isCodeEditor ? document.createElement("pre") : null;
+        if (codeShell) {
+            codeShell.className = "md-code-editor-shell";
+            codeHighlight.className = "md-code-editor-highlight";
+            codeHighlight.setAttribute("aria-hidden", "true");
+            codeShell.appendChild(codeHighlight);
+            unit.appendChild(codeShell);
+        }
         const textarea = document.createElement("textarea");
         textarea.className = sourceClass(unit);
         textarea.setAttribute("data-block-id", id);
@@ -1582,7 +2019,17 @@
         textarea.setAttribute("autocomplete", "off");
         textarea.setAttribute("rows", "1");
         textarea.value = source;
-        unit.appendChild(textarea);
+        textarea.__renderedHtml = renderedHtml;
+        textarea.__renderedSource = source;
+        textarea.addEventListener("pointerdown", beginEditorSelectionIntent, true);
+        if (codeShell) {
+            codeShell.appendChild(textarea);
+            textarea.__codeShell = codeShell;
+            textarea.__codeHighlight = codeHighlight;
+            refreshCodeHighlight(textarea);
+        } else {
+            unit.appendChild(textarea);
+        }
         fit(textarea);
 
         try {
@@ -1604,6 +2051,7 @@
         textarea.addEventListener("input", function () {
 
             mdSources[id] = textarea.value;
+            refreshCodeHighlight(textarea);
             syncBlankVisualState(unit, textarea);
             fit(textarea);
             if (isSingleLineUnit(unit) && textarea.value.indexOf(String.fromCharCode(10)) >= 0) {
@@ -1640,9 +2088,12 @@
                 const targetLine = event.key === "Backspace" ? Math.max(0, line - 1) : line;
                 if (finishWithDeletedBlankLine(unit, id, textarea, targetLine)) return;
             }
-            if (event.key === "Tab") {
+            const codeEditing = isCodeEditingUnit(unit);
+            const codeBodyEditing = codeEditing && isCodeBodySelection(textarea);
+            if (codeEditing && deletePairedSymbols(event, textarea, unit)) return;
+            if (codeBodyEditing && event.key === "Tab") {
                 event.preventDefault();
-                insertText(textarea, "    ");
+                indentTextareaSelection(textarea, event.shiftKey);
                 return;
             }
             if (event.key === "Enter") {
@@ -1655,10 +2106,13 @@
                     textarea.style.caretColor = "transparent";
                     unit.classList.add("render-pending");
                     finishWithInsertedLine(unit, id, textarea, countNewlinesBefore(nextValue, start + 1), nextValue);
+                } else if (codeBodyEditing) {
+                    event.preventDefault();
+                    insertCodeNewline(textarea);
                 }
                 return;
             }
-            handleAutoPairing(event, textarea, id);
+            if (codeBodyEditing) handleAutoPairing(event, textarea, id, unit);
         });
     }
 
@@ -1807,11 +2261,23 @@
         const lower = key.toLowerCase();
         const active = document.activeElement;
         const editingText = active && (active.tagName === "TEXTAREA" || active.getAttribute("contenteditable") === "true");
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && lower === "a") {
+            event.preventDefault();
+            event.stopPropagation();
+            requestSelectWholeDocument();
+            return;
+        }
         if (!editingText && (key === "Delete" || key === "Backspace") && deleteSelectedTableAxis(event)) return;
         if (!editingText && (event.ctrlKey || event.metaKey) && !event.shiftKey && lower === "z") {
             event.preventDefault();
             event.stopPropagation();
             send("undo", "-1", "");
+            return;
+        }
+        if (!editingText && (event.ctrlKey || event.metaKey) && (lower === "y" || (event.shiftKey && lower === "z"))) {
+            event.preventDefault();
+            event.stopPropagation();
+            send("redo", "-1", "");
         }
     }, true);
 
@@ -1831,19 +2297,33 @@
     resumePendingTableOperation();
     document.addEventListener("pointerdown", beginPointerIntent, true);
     document.addEventListener("pointermove", updatePointerIntent, true);
+    document.addEventListener("pointermove", updateEditorSelectionIntent, true);
     document.addEventListener("pointermove", updateTableResize, true);
     document.addEventListener("pointermove", updateTableMove, true);
     document.addEventListener("pointermove", updateTablePan, true);
     document.addEventListener("pointerup", finishPointerIntent, true);
+    document.addEventListener("pointerup", finishEditorSelectionIntent, true);
     document.addEventListener("pointerup", finishTableResize, true);
     document.addEventListener("pointerup", finishTableMove, true);
     document.addEventListener("pointerup", finishTablePan, true);
     document.addEventListener("pointercancel", finishTableMove, true);
     document.addEventListener("pointercancel", finishTablePan, true);
     document.addEventListener("pointercancel", clearPointerIntent, true);
+    document.addEventListener("pointercancel", finishEditorSelectionIntent, true);
     document.addEventListener("mousedown", rememberSwitchTargetFromEvent, true);
     document.addEventListener("click", function (event) {
         if (event.target.closest("textarea")) return;
+        const wikiLink = event.target.closest("a.wiki-link");
+        if (wikiLink) {
+            event.preventDefault();
+            event.stopPropagation();
+            saveScrollState();
+            if (window.chrome && chrome.webview) {
+                const target = wikiLink.getAttribute("data-wiki-target") || "";
+                chrome.webview.postMessage("wikilink|0|" + encodeURIComponent(target));
+            }
+            return;
+        }
         if (event.target.tagName === "IMG") {
             event.preventDefault();
             event.stopPropagation();
@@ -1854,6 +2334,7 @@
     setTimeout(function () {
         highlightSearch();
         scheduleRestoreScroll();
+        restorePendingDocumentSelectAll();
     }, 60);
 
     window.addEventListener("scroll", function () {

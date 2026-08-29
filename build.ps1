@@ -40,6 +40,9 @@ $sources = @(
     (Join-Path $Root 'SavedFileBackupStore.cs'),
     (Join-Path $Root 'MarkdownStyle.cs'),
     (Join-Path $Root 'MarkdownTableMutation.cs'),
+    (Join-Path $Root 'WikiLinkResolver.cs'),
+    (Join-Path $Root 'FluentControls.cs'),
+    (Join-Path $Root 'HtmlSanitizer.cs'),
     (Join-Path $Root 'Markdown.cs'),
     (Join-Path $Root 'TableEditorForm.cs')
 )
@@ -54,6 +57,11 @@ $embeddedResources = @(
     @{ Path = (Join-Path $Root 'Resources\preview.js'); Name = 'MDreader.Resources.preview.js' },
     @{ Path = (Join-Path $Root 'Resources\copy-code.js'); Name = 'MDreader.Resources.copy-code.js' }
 )
+
+$applicationIcon = Join-Path $Root 'Assets\Branding\Final\MDreader.ico'
+if (-not (Test-Path -LiteralPath $applicationIcon)) {
+    throw ('Missing application icon: ' + $applicationIcon)
+}
 
 function Test-JavaScriptSyntax {
     param([string[]]$Scripts)
@@ -73,7 +81,13 @@ function Test-JavaScriptSyntax {
 
 Test-JavaScriptSyntax -Scripts $scriptResources
 
-$args = @('/nologo', '/target:winexe', ('/out:' + $Output), ('/win32manifest:' + (Join-Path $Root 'MDreader.manifest')))
+$args = @(
+    '/nologo',
+    '/target:winexe',
+    ('/out:' + $Output),
+    ('/win32manifest:' + (Join-Path $Root 'MDreader.manifest')),
+    ('/win32icon:' + $applicationIcon)
+)
 foreach ($ref in $references) { $args += ('/reference:' + $ref) }
 foreach ($resource in $embeddedResources) {
     if (-not (Test-Path -LiteralPath $resource['Path'])) { throw ('Missing embedded resource: ' + $resource['Path']) }
@@ -92,7 +106,7 @@ function Invoke-MarkdownTest {
     )
 
     $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ($Name + '-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
-    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'Markdown.cs'), (Join-Path $Root $Source))
+    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'HtmlSanitizer.cs'), (Join-Path $Root 'Markdown.cs'), (Join-Path $Root $Source))
     & $csc @testArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $testOutput
@@ -135,6 +149,33 @@ function Invoke-MarkdownTableMutationTest {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+function Invoke-WikiLinkResolverTest {
+    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ('MDreader-WikiLinkResolverTest-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $testArgs = @('/nologo', '/target:exe', ('/out:' + $testOutput), (Join-Path $Root 'WikiLinkResolver.cs'), (Join-Path $Root 'tests\WikiLinkResolverTest.cs'))
+    & $csc @testArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $testOutput
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-FluentControlsContractTest {
+    $testOutput = Join-Path ([System.IO.Path]::GetTempPath()) ('MDreader-FluentControlsContractTest-' + $PID.ToString() + '-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $testArgs = @(
+        '/nologo',
+        '/target:exe',
+        ('/out:' + $testOutput),
+        '/reference:System.dll',
+        '/reference:System.Drawing.dll',
+        '/reference:System.Windows.Forms.dll',
+        (Join-Path $Root 'FluentControls.cs'),
+        (Join-Path $Root 'tests\FluentControlsContractTest.cs')
+    )
+    & $csc @testArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $testOutput
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 function Invoke-PreviewTableContractTest {
     $node = Get-Command node -ErrorAction SilentlyContinue
     if (-not $node) {
@@ -145,18 +186,38 @@ function Invoke-PreviewTableContractTest {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+function Invoke-PreviewCodeEditorContractTest {
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $node) {
+        Write-Warning 'Node.js not found; skipped preview code editor contract test.'
+        return
+    }
+    & $node.Source (Join-Path $Root 'tests\PreviewCodeEditorContractTest.js')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 function Invoke-PersistencePolicyContractTest {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'tests\PersistencePolicyContractTest.ps1')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-ResponsivePreviewContractTest {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'tests\ResponsivePreviewContractTest.ps1')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 if ($SmokeTest) {
     Invoke-MarkdownTest -Name 'MDreader-MarkdownSmokeTest' -Source 'tests\MarkdownSmokeTest.cs'
     Invoke-MarkdownTest -Name 'MDreader-MarkdownGoldenTest' -Source 'tests\MarkdownGoldenTest.cs'
+    Invoke-MarkdownTest -Name 'MDreader-HtmlMathEmbedTest' -Source 'tests\HtmlMathEmbedTest.cs'
     Invoke-BackupStoreTest
     Invoke-MarkdownStyleTest
     Invoke-BackupDiffBuilderTest
     Invoke-MarkdownTableMutationTest
+    Invoke-WikiLinkResolverTest
+    Invoke-FluentControlsContractTest
     Invoke-PreviewTableContractTest
+    Invoke-PreviewCodeEditorContractTest
     Invoke-PersistencePolicyContractTest
+    Invoke-ResponsivePreviewContractTest
 }

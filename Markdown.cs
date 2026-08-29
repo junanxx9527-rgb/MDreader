@@ -86,7 +86,21 @@ namespace MDreader
                     continue;
                 }
 
-                if (line.Trim() == "$$")
+                string trimmedMathLine = line.Trim();
+                if (!inMath && trimmedMathLine.Length >= 4 &&
+                    trimmedMathLine.StartsWith("$$", StringComparison.Ordinal) &&
+                    trimmedMathLine.EndsWith("$$", StringComparison.Ordinal))
+                {
+                    closeParagraph();
+                    closeList();
+                    ensureSection();
+                    html.Append("<div class=\"math-block\">\\[")
+                        .Append(Escape(trimmedMathLine.Substring(2, trimmedMathLine.Length - 4).Trim()))
+                        .AppendLine("\\]</div>");
+                    continue;
+                }
+
+                if (trimmedMathLine == "$$")
                 {
                     if (inMath)
                     {
@@ -132,6 +146,30 @@ namespace MDreader
                 if (inCode)
                 {
                     code.Add(raw);
+                    continue;
+                }
+
+                int htmlBlockEnd;
+                string rawHtmlBlock;
+                if (TryReadHtmlBlock(lines, i, out htmlBlockEnd, out rawHtmlBlock))
+                {
+                    closeParagraph();
+                    closeList();
+                    ensureSection();
+                    html.Append("<div class=\"html-block\">")
+                        .Append(HtmlSanitizer.SanitizeFragment(rawHtmlBlock))
+                        .AppendLine("</div>");
+                    i = htmlBlockEnd;
+                    continue;
+                }
+
+                string externalEmbed;
+                if (TryRenderExternalEmbed(line.Trim(), out externalEmbed))
+                {
+                    closeParagraph();
+                    closeList();
+                    ensureSection();
+                    html.AppendLine(externalEmbed);
                     continue;
                 }
 
@@ -310,6 +348,16 @@ namespace MDreader
                 case "typescript": return "TypeScript";
                 case "cs":
                 case "csharp": return "C#";
+                case "c": return "C";
+                case "cc":
+                case "cpp":
+                case "cxx":
+                case "c++": return "C++";
+                case "java": return "Java";
+                case "go":
+                case "golang": return "Go";
+                case "rs":
+                case "rust": return "Rust";
                 case "ps":
                 case "ps1":
                 case "powershell": return "PowerShell";
@@ -334,6 +382,12 @@ namespace MDreader
             if (IsPythonLanguage(normalized)) return HighlightPython(source);
             if (IsJavaScriptLanguage(normalized)) return HighlightGeneric(source, new HashSet<string>(new[] { "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "finally", "for", "from", "function", "if", "import", "in", "instanceof", "let", "new", "of", "return", "static", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield" }), new HashSet<string>(new[] { "false", "null", "true", "undefined" }), "//");
             if (IsCSharpLanguage(normalized)) return HighlightGeneric(source, new HashSet<string>(new[] { "abstract", "as", "async", "await", "base", "bool", "break", "case", "catch", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "record", "ref", "return", "sealed", "short", "sizeof", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "using", "var", "virtual", "void", "volatile", "while" }), new HashSet<string>(new[] { "false", "null", "true" }), "//");
+            if (IsCLanguage(normalized)) return HighlightGeneric(source, new HashSet<string>(new[] { "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while" }), new HashSet<string>(new[] { "NULL", "true", "false" }), "//", new HashSet<string>(new[] { "printf", "scanf", "malloc", "free", "sizeof" }));
+            if (IsCppLanguage(normalized)) return HighlightGeneric(source, new HashSet<string>(new[] { "alignas", "alignof", "auto", "bool", "break", "case", "catch", "char", "class", "concept", "const", "constexpr", "continue", "default", "delete", "do", "double", "else", "enum", "explicit", "extern", "float", "for", "friend", "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "operator", "private", "protected", "public", "return", "short", "signed", "sizeof", "static", "struct", "switch", "template", "this", "throw", "try", "typedef", "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "while" }), new HashSet<string>(new[] { "nullptr", "true", "false", "NULL" }), "//", new HashSet<string>(new[] { "std", "string", "vector", "map", "set", "cout", "cin", "endl", "size_t" }));
+            if (normalized == "java") return HighlightGeneric(source, new HashSet<string>(new[] { "abstract", "boolean", "break", "byte", "case", "catch", "char", "class", "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "return", "short", "static", "super", "switch", "synchronized", "this", "throw", "throws", "try", "void", "volatile", "while" }), new HashSet<string>(new[] { "true", "false", "null" }), "//", new HashSet<string>(new[] { "String", "System", "Integer", "Long", "Double", "Boolean", "Object", "List", "Map", "Set" }));
+            if (normalized == "go" || normalized == "golang") return HighlightGeneric(source, new HashSet<string>(new[] { "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var" }), new HashSet<string>(new[] { "true", "false", "nil", "iota" }), "//", new HashSet<string>(new[] { "append", "cap", "close", "copy", "delete", "len", "make", "new", "panic", "print", "println", "recover" }));
+            if (normalized == "rs" || normalized == "rust") return HighlightGeneric(source, new HashSet<string>(new[] { "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "type", "unsafe", "use", "where", "while" }), new HashSet<string>(new[] { "true", "false", "None", "Some", "Ok", "Err" }), "//", new HashSet<string>(new[] { "Box", "Option", "Result", "String", "Vec", "println", "format", "panic" }));
+            if (normalized == "sh" || normalized == "shell" || normalized == "bash") return HighlightGeneric(source, new HashSet<string>(new[] { "case", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in", "select", "then", "time", "until", "while" }), new HashSet<string>(new[] { "true", "false" }), "#", new HashSet<string>(new[] { "cd", "echo", "eval", "exec", "exit", "export", "printf", "read", "set", "source", "test", "trap", "unset" }));
             if (IsPowerShellLanguage(normalized)) return HighlightGeneric(source, new HashSet<string>(new[] { "begin", "break", "catch", "class", "continue", "data", "do", "dynamicparam", "else", "elseif", "end", "exit", "filter", "finally", "for", "foreach", "from", "function", "if", "in", "param", "process", "return", "switch", "throw", "trap", "try", "until", "using", "var", "while" }), new HashSet<string>(new[] { "$false", "$null", "$true" }), "#");
             return Escape(source);
         }
@@ -351,6 +405,16 @@ namespace MDreader
         private static bool IsCSharpLanguage(string language)
         {
             return language == "cs" || language == "csharp";
+        }
+
+        private static bool IsCLanguage(string language)
+        {
+            return language == "c" || language == "h";
+        }
+
+        private static bool IsCppLanguage(string language)
+        {
+            return language == "cc" || language == "cpp" || language == "cxx" || language == "c++" || language == "hpp";
         }
 
         private static bool IsPowerShellLanguage(string language)
@@ -750,6 +814,12 @@ namespace MDreader
         private static string StripInlineMarkdown(string source)
         {
             string text = source;
+            text = Regex.Replace(text, @"(?<!\\)\[\[([^\[\]\r\n]+)\]\]", delegate(Match match)
+            {
+                string value = match.Groups[1].Value;
+                int alias = value.IndexOf('|');
+                return alias >= 0 ? value.Substring(alias + 1) : value;
+            });
             text = Regex.Replace(text, @"!\[([^\]]*)\]\([^)]+\)", "$1");
             text = Regex.Replace(text, @"\[([^\]]+)\]\([^)]+\)", "$1");
             text = Regex.Replace(text, @"[`*_~]", string.Empty);
@@ -758,19 +828,202 @@ namespace MDreader
 
         private static string Inline(string source)
         {
-            string html = Escape(source);
+            var protectedHtml = new List<string>();
+            string prepared = source ?? string.Empty;
+            prepared = Regex.Replace(prepared, @"`([^`\r\n]+)`", delegate(Match match)
+            {
+                return ProtectInline(protectedHtml, "<code>" + Escape(match.Groups[1].Value) + "</code>");
+            });
+            prepared = Regex.Replace(prepared, @"<(?<tag>[A-Za-z][A-Za-z0-9:-]*)\b[^>]*>.*?</\k<tag>\s*>", delegate(Match match)
+            {
+                return ProtectInline(protectedHtml, HtmlSanitizer.SanitizeFragment(match.Value));
+            }, RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            prepared = Regex.Replace(prepared, @"<!--.*?-->|<\s*/?\s*[A-Za-z][^>]*>", delegate(Match match)
+            {
+                return ProtectInline(protectedHtml, HtmlSanitizer.SanitizeFragment(match.Value));
+            }, RegexOptions.Singleline);
+            prepared = Regex.Replace(prepared, @"(?<![\\$])\$(?!\$)(.+?)(?<![\\$])\$(?!\$)", delegate(Match match)
+            {
+                return ProtectInline(protectedHtml, "<span class=\"math-inline\">\\(" + Escape(match.Groups[1].Value) + "\\)</span>");
+            });
+            prepared = Regex.Replace(prepared, @"(?<!\\)\[\[([^\[\]\r\n]+)\]\]", delegate(Match match)
+            {
+                string value = match.Groups[1].Value.Trim();
+                int aliasIndex = value.IndexOf('|');
+                string target = (aliasIndex >= 0 ? value.Substring(0, aliasIndex) : value).Trim();
+                string label = (aliasIndex >= 0 ? value.Substring(aliasIndex + 1) : target).Trim();
+                if (label.Length == 0) label = target;
+                if (target.Length == 0) return Escape(match.Value);
+                string link = "<a class=\"wiki-link\" href=\"#\" data-wiki-target=\"" + EscapeAttribute(target) + "\" title=\"打开内部文档：" + EscapeAttribute(target) + "\">" + Escape(label) + "</a>";
+                return ProtectInline(protectedHtml, link);
+            });
+
+            string html = Escape(prepared);
             html = Regex.Replace(html, @"!\[([^\]]*)\]\(([^)]+)\)", "<img alt=\"$1\" src=\"$2\">");
             html = Regex.Replace(html, @"\[([^\]]+)\]\(([^)]+)\)", "<a href=\"$2\">$1</a>");
             html = Regex.Replace(html, @"\[\^([^\]]+)\]", "<sup id=\"fnref-$1\"><a href=\"#fn-$1\">$1</a></sup>");
-            html = Regex.Replace(html, @"\$([^$]+)\$", "<span class=\"math-inline\">\\($1\\)</span>");
             html = Regex.Replace(html, @"==([^=]+)==", "<mark>$1</mark>");
-            html = Regex.Replace(html, @"`([^`]+)`", "<code>$1</code>");
             html = Regex.Replace(html, @"\*\*([^*]+)\*\*", "<strong>$1</strong>");
             html = Regex.Replace(html, @"__([^_]+)__", "<strong>$1</strong>");
             html = Regex.Replace(html, @"\*([^*]+)\*", "<em>$1</em>");
             html = Regex.Replace(html, @"_([^_]+)_", "<em>$1</em>");
             html = Regex.Replace(html, @"~~([^~]+)~~", "<del>$1</del>");
-            return html;
+            for (int i = 0; i < protectedHtml.Count; i++)
+            {
+                html = html.Replace(InlineToken(i), protectedHtml[i]);
+            }
+            return HtmlSanitizer.SanitizeFragment(html);
+        }
+
+        private static string ProtectInline(List<string> values, string html)
+        {
+            int index = values.Count;
+            values.Add(html ?? string.Empty);
+            return InlineToken(index);
+        }
+
+        private static string InlineToken(int index)
+        {
+            return "\uE000MDHTML" + index.ToString() + "\uE001";
+        }
+
+        public static bool IsHtmlBlockStart(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return false;
+            string trimmed = line.TrimStart();
+            if (trimmed.StartsWith("<!--", StringComparison.Ordinal)) return true;
+            return Regex.IsMatch(trimmed,
+                @"^</?(address|article|aside|audio|blockquote|center|details|div|dl|fieldset|figure|footer|h[1-6]|header|hr|iframe|main|math|nav|ol|p|picture|pre|section|svg|table|ul|video)(\s|/?>)",
+                RegexOptions.IgnoreCase);
+        }
+
+        private static bool TryReadHtmlBlock(string[] lines, int start, out int end, out string html)
+        {
+            end = start;
+            html = string.Empty;
+            if (lines == null || start < 0 || start >= lines.Length || !IsHtmlBlockStart(lines[start])) return false;
+
+            var block = new List<string>();
+            bool comment = lines[start].TrimStart().StartsWith("<!--", StringComparison.Ordinal);
+            for (int i = start; i < lines.Length; i++)
+            {
+                if (i > start && !comment && string.IsNullOrWhiteSpace(lines[i])) break;
+                block.Add(lines[i]);
+                end = i;
+                if (comment && lines[i].IndexOf("-->", StringComparison.Ordinal) >= 0) break;
+            }
+            html = string.Join("\n", block.ToArray());
+            return true;
+        }
+
+        private static bool TryRenderExternalEmbed(string line, out string html)
+        {
+            html = string.Empty;
+            Match image = Regex.Match(line ?? string.Empty, @"^!\[([^\]]*)\]\(\s*(https?://[^\s)]+)\s*\)$", RegexOptions.IgnoreCase);
+            if (!image.Success) return false;
+
+            string label = image.Groups[1].Value.Trim();
+            string source = image.Groups[2].Value;
+            if (!HtmlSanitizer.IsSafeUri(source, false)) return false;
+
+            Uri uri;
+            if (!Uri.TryCreate(source, UriKind.Absolute, out uri)) return false;
+            string host = uri.Host.ToLowerInvariant();
+            string path = uri.AbsolutePath;
+            string embedUrl = null;
+            string kind = "web";
+
+            string youtubeId = GetYouTubeId(uri);
+            if (youtubeId != null)
+            {
+                embedUrl = "https://www.youtube-nocookie.com/embed/" + youtubeId;
+                kind = "video";
+            }
+            else if (host == "vimeo.com" || host.EndsWith(".vimeo.com", StringComparison.Ordinal))
+            {
+                Match id = Regex.Match(path, @"/(\d+)");
+                if (id.Success)
+                {
+                    embedUrl = "https://player.vimeo.com/video/" + id.Groups[1].Value;
+                    kind = "video";
+                }
+            }
+            else if (host == "bilibili.com" || host.EndsWith(".bilibili.com", StringComparison.Ordinal) || host == "b23.tv")
+            {
+                Match id = Regex.Match(path, @"/video/(BV[A-Za-z0-9]+|av\d+)", RegexOptions.IgnoreCase);
+                if (id.Success)
+                {
+                    string key = id.Groups[1].Value;
+                    embedUrl = key.StartsWith("BV", StringComparison.OrdinalIgnoreCase)
+                        ? "https://player.bilibili.com/player.html?bvid=" + key
+                        : "https://player.bilibili.com/player.html?aid=" + key.Substring(2);
+                    kind = "video";
+                }
+            }
+            else if (host == "twitter.com" || host.EndsWith(".twitter.com", StringComparison.Ordinal) ||
+                host == "x.com" || host.EndsWith(".x.com", StringComparison.Ordinal))
+            {
+                Match status = Regex.Match(path, @"/status/(\d+)", RegexOptions.IgnoreCase);
+                if (status.Success)
+                {
+                    embedUrl = "https://platform.twitter.com/embed/Tweet.html?id=" + status.Groups[1].Value;
+                    kind = "social";
+                }
+            }
+
+            string extension = System.IO.Path.GetExtension(path).ToLowerInvariant();
+            if (embedUrl != null)
+            {
+                html = BuildIframeEmbed(embedUrl, label, kind);
+                return true;
+            }
+            if (extension == ".mp3" || extension == ".wav" || extension == ".ogg" || extension == ".m4a" || extension == ".flac")
+            {
+                html = HtmlSanitizer.SanitizeFragment("<div class=\"external-embed external-audio\"><audio src=\"" + EscapeAttribute(source) + "\" controls></audio></div>");
+                return true;
+            }
+            if (extension == ".mp4" || extension == ".webm" || extension == ".ogv" || extension == ".mov")
+            {
+                html = HtmlSanitizer.SanitizeFragment("<div class=\"external-embed external-video\"><video src=\"" + EscapeAttribute(source) + "\" controls preload=\"metadata\"></video></div>");
+                return true;
+            }
+            if (extension == ".pdf")
+            {
+                html = BuildIframeEmbed(source, label, "document");
+                return true;
+            }
+            return false;
+        }
+
+        private static string BuildIframeEmbed(string source, string label, string kind)
+        {
+            string title = string.IsNullOrWhiteSpace(label) ? "外部嵌入内容" : label;
+            string raw = "<div class=\"external-embed external-" + EscapeAttribute(kind) + "\">" +
+                "<iframe class=\"external-embed-frame\" src=\"" + EscapeAttribute(source) + "\" title=\"" +
+                EscapeAttribute(title) + "\"></iframe>" +
+                "<a class=\"external-embed-link\" href=\"" + EscapeAttribute(source) +
+                "\" target=\"_blank\">在浏览器中打开</a></div>";
+            return HtmlSanitizer.SanitizeFragment(raw);
+        }
+
+        private static string GetYouTubeId(Uri uri)
+        {
+            string host = uri.Host.ToLowerInvariant();
+            if (host == "youtu.be") return SafeMediaId(uri.AbsolutePath.Trim('/'));
+            if (host == "youtube.com" || host.EndsWith(".youtube.com", StringComparison.Ordinal) ||
+                host == "youtube-nocookie.com" || host.EndsWith(".youtube-nocookie.com", StringComparison.Ordinal))
+            {
+                Match pathId = Regex.Match(uri.AbsolutePath, @"^/(embed|shorts|live)/([^/?#]+)", RegexOptions.IgnoreCase);
+                if (pathId.Success) return SafeMediaId(pathId.Groups[2].Value);
+                Match queryId = Regex.Match(uri.Query, @"(?:^|[?&])v=([^&#]+)", RegexOptions.IgnoreCase);
+                if (queryId.Success) return SafeMediaId(Uri.UnescapeDataString(queryId.Groups[1].Value));
+            }
+            return null;
+        }
+
+        private static string SafeMediaId(string value)
+        {
+            return !string.IsNullOrWhiteSpace(value) && Regex.IsMatch(value, @"^[A-Za-z0-9_-]+$") ? value : null;
         }
 
         private static string Escape(string value)

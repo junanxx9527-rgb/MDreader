@@ -11,6 +11,7 @@
     <FrameworkPathOverride>$(WINDIR)\Microsoft.NET\Framework64\v4.0.30319</FrameworkPathOverride>
     <FileAlignment>512</FileAlignment>
     <ApplicationManifest>MDreader.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\Branding\Final\MDreader.ico</ApplicationIcon>
     <StartupObject>MDreader.Program</StartupObject>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
   </PropertyGroup>
@@ -55,6 +56,9 @@
     <Compile Include="SavedFileBackupStore.cs" />
     <Compile Include="MarkdownStyle.cs" />
     <Compile Include="MarkdownTableMutation.cs" />
+    <Compile Include="WikiLinkResolver.cs" />
+    <Compile Include="FluentControls.cs" />
+    <Compile Include="HtmlSanitizer.cs" />
     <Compile Include="Markdown.cs" />
     <Compile Include="TableEditorForm.cs" />
   </ItemGroup>
@@ -72,16 +76,24 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="Assets\Branding\Final\MDreader.ico" />
+    <None Include="Assets\Branding\Build-Icon.ps1" />
+    <None Include="Assets\Branding\Final\mdreader-icon-master.png" />
+    <None Include="Assets\Branding\Source\mdreader-icon-approved.png" />
     <None Include="MDreader.manifest" />
     <None Include="README.md" />
     <None Include="TYPORA_PARITY.md" />
     <None Include="tests\MarkdownSmokeTest.cs" />
     <None Include="tests\MarkdownGoldenTest.cs" />
+    <None Include="tests\HtmlMathEmbedTest.cs" />
     <None Include="tests\SavedFileBackupStoreTest.cs" />
     <None Include="tests\BackupDiffBuilderTest.cs" />
     <None Include="tests\MarkdownStyleApplierTest.cs" />
     <None Include="tests\MarkdownTableMutationTest.cs" />
+    <None Include="tests\WikiLinkResolverTest.cs" />
+    <None Include="tests\FluentControlsContractTest.cs" />
     <None Include="tests\PreviewTableContractTest.js" />
+    <None Include="tests\ResponsivePreviewContractTest.ps1" />
     <None Include="tests\fixtures\markdown-golden.md" />
     <None Include="tests\fixtures\table-interaction.md" />
     <Content Include="Microsoft.Web.WebView2.Core.dll">

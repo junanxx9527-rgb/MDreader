@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
@@ -37,12 +38,24 @@ namespace MDreader
         private Panel previewPanel;
         private WebView2 modernPreview;
         private WebBrowser preview;
-        private ListBox outline;
+        private SmoothOutlineList outline;
         private TabControl navigationTabs;
         private TabPage filesPage;
         private TabPage outlinePage;
         private TabPage searchPage;
         private TreeView fileTree;
+        private Panel workspaceHeader;
+        private Label workspaceCaptionLabel;
+        private Label workspaceNameLabel;
+        private Label workspacePathLabel;
+        private Button workspaceBrowseButton;
+        private ToolTip workspaceToolTip;
+        private TableLayoutPanel searchPageLayout;
+        private TableLayoutPanel searchControlsLayout;
+        private TableLayoutPanel searchOptionsPanel;
+        private FluentCardPanel searchCard;
+        private FluentTextBoxHost searchBoxHost;
+        private FluentTextBoxHost replaceBoxHost;
         private TextBox searchBox;
         private TextBox replaceBox;
         private Button searchButton;
@@ -56,8 +69,13 @@ namespace MDreader
         private TabControl documentTabs;
         private ToolStripMenuItem recentFilesMenu;
         private ToolStripMenuItem darkModeMenuItem;
+        private ToolStripButton undoToolbarButton;
+        private ToolStripButton redoToolbarButton;
         private Panel outlinePanel;
         private Label outlineTitle;
+        private NavigationToggleButton navigationToggleButton;
+        private NavigationToggleButton collapsedNavigationToggleButton;
+        private ToolTip navigationToolTip;
         private Panel editorPanel;
         private Splitter leftSplitter;
         private Splitter middleSplitter;
@@ -128,7 +146,6 @@ namespace MDreader
         private readonly List<DocumentState> openDocuments = new List<DocumentState>();
         private readonly List<string> recentFiles = new List<string>();
         private readonly List<SearchHit> searchHits = new List<SearchHit>();
-        private readonly Stack<EditorUndoSnapshot> editorUndoSnapshots = new Stack<EditorUndoSnapshot>();
         private readonly object filePersistenceLock = new object();
         private DocumentState activeDocument;
 
@@ -148,6 +165,8 @@ namespace MDreader
             public bool Dirty;
             public string DraftId;
             public TabPage Tab;
+            public readonly Stack<EditorUndoSnapshot> UndoSnapshots = new Stack<EditorUndoSnapshot>();
+            public readonly Stack<EditorUndoSnapshot> RedoSnapshots = new Stack<EditorUndoSnapshot>();
         }
 
         private class AutoSaveSnapshot
@@ -215,10 +234,11 @@ namespace MDreader
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = MakeUiFont(9.5f, FontStyle.Regular);
             Text = "MDreader";
-            Width = 1480;
-            Height = 920;
-            MinimumSize = new Size(1080, 700);
-            StartPosition = FormStartPosition.CenterScreen;
+            using (Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+            {
+                if (appIcon != null) Icon = (Icon)appIcon.Clone();
+            }
+            ConfigureInitialWindowBounds();
             BackColor = Color.FromArgb(229, 235, 242);
 
             previewFile = Path.Combine(Path.GetTempPath(), "MDreader-preview-" + Guid.NewGuid().ToString("N") + ".html");
@@ -296,135 +316,257 @@ namespace MDreader
             outlineTitle = new Label();
             outlineTitle.Text = "导航";
             outlineTitle.Dock = DockStyle.Top;
-            outlineTitle.Height = 36;
+            outlineTitle.Height = 42;
             outlineTitle.TextAlign = ContentAlignment.MiddleLeft;
-            outlineTitle.Padding = new Padding(14, 0, 0, 0);
+            outlineTitle.Padding = new Padding(16, 2, 0, 0);
             outlineTitle.Font = MakeUiFont(10.0f, FontStyle.Bold);
             outlineTitle.ForeColor = Color.FromArgb(74, 86, 101);
+
+            navigationToggleButton = new NavigationToggleButton();
+            navigationToggleButton.NavigationVisible = true;
+            navigationToggleButton.Dock = DockStyle.Right;
+            navigationToggleButton.Width = 44;
+            navigationToggleButton.Click += delegate { TogglePreviewMode(); };
+            outlineTitle.Padding = new Padding(16, 2, 48, 0);
+            outlineTitle.Controls.Add(navigationToggleButton);
+            navigationToolTip = new ToolTip();
+            navigationToolTip.SetToolTip(navigationToggleButton, "隐藏导航栏  F5");
 
             navigationTabs = new ThemedTabControl();
             ((ThemedTabControl)navigationTabs).ShowCloseButton = false;
             ((ThemedTabControl)navigationTabs).CenterTabText = true;
             ((ThemedTabControl)navigationTabs).AccentOnTop = false;
+            ((ThemedTabControl)navigationTabs).PillTabs = true;
             navigationTabs.Dock = DockStyle.Fill;
             navigationTabs.Appearance = TabAppearance.FlatButtons;
             navigationTabs.SizeMode = TabSizeMode.Fixed;
             navigationTabs.DrawMode = TabDrawMode.OwnerDrawFixed;
             navigationTabs.TabStop = false;
-            navigationTabs.ItemSize = new Size(72, 30);
+            navigationTabs.ItemSize = new Size(78, 32);
             navigationTabs.Padding = new Point(0, 0);
             navigationTabs.Font = MakeUiFont(9.5f, FontStyle.Regular);
             navigationTabs.DrawItem += OnNavigationTabDrawItem;
 
             filesPage = new TabPage("文件");
-            fileTree = new TreeView();
+            filesPage.Padding = new Padding(0);
+
+            workspaceHeader = new Panel();
+            workspaceHeader.Dock = DockStyle.Top;
+            workspaceHeader.Height = 88;
+            workspaceHeader.Padding = new Padding(16, 10, 12, 8);
+
+            workspaceCaptionLabel = new Label();
+            workspaceCaptionLabel.Text = "当前工作区";
+            workspaceCaptionLabel.AutoSize = false;
+            workspaceCaptionLabel.Location = new Point(16, 9);
+            workspaceCaptionLabel.Size = new Size(220, 18);
+            workspaceCaptionLabel.Font = MakeUiFont(8.2f, FontStyle.Bold);
+
+            workspaceNameLabel = new Label();
+            workspaceNameLabel.AutoSize = false;
+            workspaceNameLabel.Location = new Point(16, 28);
+            workspaceNameLabel.Size = new Size(244, 24);
+            workspaceNameLabel.Font = MakeUiFont(10.2f, FontStyle.Bold);
+            workspaceNameLabel.AutoEllipsis = true;
+
+            workspacePathLabel = new Label();
+            workspacePathLabel.AutoSize = false;
+            workspacePathLabel.Location = new Point(16, 54);
+            workspacePathLabel.Size = new Size(270, 22);
+            workspacePathLabel.Font = MakeUiFont(8.4f, FontStyle.Regular);
+            workspacePathLabel.AutoEllipsis = true;
+
+            workspaceBrowseButton = new Button();
+            workspaceBrowseButton.Text = "…";
+            workspaceBrowseButton.Location = new Point(270, 22);
+            workspaceBrowseButton.Size = new Size(34, 30);
+            workspaceBrowseButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            workspaceBrowseButton.FlatStyle = FlatStyle.Flat;
+            workspaceBrowseButton.FlatAppearance.BorderSize = 0;
+            workspaceBrowseButton.Font = MakeUiFont(11.0f, FontStyle.Bold);
+            workspaceBrowseButton.Cursor = Cursors.Hand;
+            workspaceBrowseButton.TabStop = false;
+            workspaceBrowseButton.Click += delegate { PickWorkspaceFolder(); };
+            workspaceToolTip = new ToolTip();
+            workspaceToolTip.SetToolTip(workspaceBrowseButton, "切换工作区文件夹  Ctrl+Shift+O");
+
+            workspaceHeader.Controls.Add(workspaceCaptionLabel);
+            workspaceHeader.Controls.Add(workspaceNameLabel);
+            workspaceHeader.Controls.Add(workspacePathLabel);
+            workspaceHeader.Controls.Add(workspaceBrowseButton);
+
+            Panel fileTreeHost = new Panel();
+            fileTreeHost.Dock = DockStyle.Fill;
+            fileTreeHost.Padding = new Padding(8, 6, 5, 8);
+            fileTree = new FluentWorkspaceTree();
             fileTree.Dock = DockStyle.Fill;
             fileTree.BorderStyle = BorderStyle.None;
             fileTree.Font = MakeUiFont(9.6f, FontStyle.Regular);
-            fileTree.ItemHeight = 26;
+            fileTree.ItemHeight = 28;
+            fileTree.Indent = 20;
             fileTree.HideSelection = false;
             fileTree.ShowLines = false;
+            fileTree.ShowRootLines = false;
+            fileTree.ShowPlusMinus = true;
+            fileTree.FullRowSelect = true;
             fileTree.ShowNodeToolTips = true;
             fileTree.AllowDrop = true;
+            fileTree.DrawMode = TreeViewDrawMode.OwnerDrawText;
+            fileTree.ImageList = CreateFileTreeImageList();
+            fileTree.DrawNode += DrawFileTreeNode;
             fileTree.AfterSelect += delegate { if (!updatingFileList && !suppressFileTreeOpen) OpenSelectedFileFromTree(); };
             fileTree.NodeMouseClick += OnFileTreeNodeMouseClick;
             fileTree.ItemDrag += OnFileTreeItemDrag;
             fileTree.DragEnter += OnFileTreeDragEnter;
             fileTree.DragOver += OnFileTreeDragOver;
             fileTree.DragDrop += OnFileTreeDragDrop;
-            filesPage.Controls.Add(fileTree);
+            fileTreeHost.Controls.Add(fileTree);
+            filesPage.Controls.Add(fileTreeHost);
+            filesPage.Controls.Add(workspaceHeader);
 
             outlinePage = new TabPage("大纲");
-            outline = new ListBox();
+            outline = new SmoothOutlineList();
             outline.Dock = DockStyle.Fill;
-            outline.BorderStyle = BorderStyle.None;
             outline.Font = MakeUiFont(10.0f, FontStyle.Regular);
             outlineBoldFont = MakeUiFont(10.0f, FontStyle.Bold);
             outline.BackColor = Color.FromArgb(238, 242, 246);
             outline.ForeColor = Color.FromArgb(31, 42, 55);
-            outline.DrawMode = DrawMode.OwnerDrawFixed;
             outline.ItemHeight = 32;
-            outline.IntegralHeight = false;
             outline.DrawItem += DrawOutlineItem;
             outline.SelectedIndexChanged += delegate { if (!updatingOutline) JumpToHeading(); };
             outlinePage.Controls.Add(outline);
 
             searchPage = new TabPage("搜索");
-            var searchLayout = new TableLayoutPanel();
-            searchLayout.Dock = DockStyle.Fill;
-            searchLayout.ColumnCount = 3;
-            searchLayout.RowCount = 4;
-            searchLayout.Padding = new Padding(8);
-            searchLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            searchLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            searchLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            searchLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            searchBox = new TextBox();
+            searchPage.Padding = new Padding(10, 10, 10, 10);
+            searchPageLayout = new TableLayoutPanel();
+            searchPageLayout.Dock = DockStyle.Fill;
+            searchPageLayout.ColumnCount = 1;
+            searchPageLayout.RowCount = 2;
+            searchPageLayout.Padding = new Padding(0);
+            searchPageLayout.Margin = new Padding(0);
+            searchPageLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            searchPageLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            searchPageLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            searchCard = new FluentCardPanel();
+            searchCard.Dock = DockStyle.Top;
+            searchCard.AutoSize = true;
+            searchCard.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            searchCard.Padding = new Padding(12);
+            searchCard.Margin = new Padding(0, 0, 0, 10);
+            searchCard.CornerRadius = 10;
+
+            searchControlsLayout = new TableLayoutPanel();
+            searchControlsLayout.Dock = DockStyle.Top;
+            searchControlsLayout.AutoSize = true;
+            searchControlsLayout.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            searchControlsLayout.ColumnCount = 2;
+            searchControlsLayout.RowCount = 5;
+            searchControlsLayout.Padding = new Padding(0);
+            searchControlsLayout.Margin = new Padding(0);
+            searchControlsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            searchControlsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            searchControlsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));
+            searchControlsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));
+            searchControlsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));
+            searchControlsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));
+            searchControlsLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34f));
+
+            searchBoxHost = new FluentTextBoxHost();
+            searchBoxHost.Dock = DockStyle.Fill;
+            searchBoxHost.Margin = new Padding(0, 0, 0, 8);
+            searchBoxHost.PlaceholderText = "搜索当前文档…";
+            searchBox = searchBoxHost.InnerTextBox;
             searchBox.Dock = DockStyle.Fill;
-            searchBox.Font = MakeUiFont(9.6f, FontStyle.Regular);
+            searchBox.Font = MakeUiFont(9.8f, FontStyle.Regular);
             searchBox.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { RunDocumentSearch(); e.SuppressKeyPress = true; } };
-            replaceBox = new TextBox();
+
+            replaceBoxHost = new FluentTextBoxHost();
+            replaceBoxHost.Dock = DockStyle.Fill;
+            replaceBoxHost.Margin = new Padding(0, 0, 0, 8);
+            replaceBoxHost.PlaceholderText = "替换为…";
+            replaceBox = replaceBoxHost.InnerTextBox;
             replaceBox.Dock = DockStyle.Fill;
-            replaceBox.Font = MakeUiFont(9.6f, FontStyle.Regular);
+            replaceBox.Font = MakeUiFont(9.8f, FontStyle.Regular);
             replaceBox.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { ReplaceSelectedSearchHit(); e.SuppressKeyPress = true; } };
-            searchButton = new Button();
+
+            searchButton = new FluentButton();
+            ((FluentButton)searchButton).IsPrimary = true;
             searchButton.Text = "查找";
-            searchButton.AutoSize = true;
+            searchButton.Dock = DockStyle.Fill;
+            searchButton.Margin = new Padding(0, 0, 4, 8);
             searchButton.Click += delegate { RunDocumentSearch(); };
-            searchAllButton = new Button();
-            searchAllButton.Text = "全局";
-            searchAllButton.AutoSize = true;
+            searchAllButton = new FluentButton();
+            searchAllButton.Text = "全局搜索";
+            searchAllButton.Dock = DockStyle.Fill;
+            searchAllButton.Margin = new Padding(4, 0, 0, 8);
             searchAllButton.Click += delegate { RunWorkspaceSearch(); };
-            replaceButton = new Button();
+            replaceButton = new FluentButton();
             replaceButton.Text = "替换";
-            replaceButton.AutoSize = true;
+            replaceButton.Dock = DockStyle.Fill;
+            replaceButton.Margin = new Padding(0, 0, 4, 8);
             replaceButton.Click += delegate { ReplaceSelectedSearchHit(); };
-            replaceAllButton = new Button();
+            replaceAllButton = new FluentButton();
             replaceAllButton.Text = "全部替换";
-            replaceAllButton.AutoSize = true;
+            replaceAllButton.Dock = DockStyle.Fill;
+            replaceAllButton.Margin = new Padding(4, 0, 0, 8);
             replaceAllButton.Click += delegate { ReplaceAllInCurrentDocument(); };
-            var searchOptionsPanel = new FlowLayoutPanel();
+
+            searchOptionsPanel = new TableLayoutPanel();
             searchOptionsPanel.Dock = DockStyle.Fill;
-            searchOptionsPanel.AutoSize = true;
-            searchOptionsPanel.WrapContents = false;
-            searchOptionsPanel.Margin = new Padding(0, 4, 0, 4);
+            searchOptionsPanel.ColumnCount = 3;
+            searchOptionsPanel.RowCount = 1;
+            searchOptionsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34f));
+            searchOptionsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33f));
+            searchOptionsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33f));
+            searchOptionsPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            searchOptionsPanel.Margin = new Padding(0, 4, 0, 0);
             searchOptionsPanel.Padding = new Padding(0);
-            searchCaseCheck = new CheckBox();
-            searchCaseCheck.Text = "区分大小写";
-            searchCaseCheck.AutoSize = true;
+            searchCaseCheck = new FluentFilterCheckBox();
+            searchCaseCheck.Text = "大小写";
+            searchCaseCheck.AutoSize = false;
+            searchCaseCheck.Dock = DockStyle.Fill;
+            searchCaseCheck.Margin = new Padding(0, 0, 6, 4);
             searchCaseCheck.CheckedChanged += delegate { RefreshSearchWithCurrentOptions(); };
-            searchWholeWordCheck = new CheckBox();
+            searchWholeWordCheck = new FluentFilterCheckBox();
             searchWholeWordCheck.Text = "整词";
-            searchWholeWordCheck.AutoSize = true;
+            searchWholeWordCheck.AutoSize = false;
+            searchWholeWordCheck.Dock = DockStyle.Fill;
+            searchWholeWordCheck.Margin = new Padding(0, 0, 6, 4);
             searchWholeWordCheck.CheckedChanged += delegate { RefreshSearchWithCurrentOptions(); };
-            searchRegexCheck = new CheckBox();
+            searchRegexCheck = new FluentFilterCheckBox();
             searchRegexCheck.Text = "正则";
-            searchRegexCheck.AutoSize = true;
+            searchRegexCheck.AutoSize = false;
+            searchRegexCheck.Dock = DockStyle.Fill;
+            searchRegexCheck.Margin = new Padding(0, 0, 0, 4);
             searchRegexCheck.CheckedChanged += delegate { RefreshSearchWithCurrentOptions(); };
-            searchOptionsPanel.Controls.Add(searchCaseCheck);
-            searchOptionsPanel.Controls.Add(searchWholeWordCheck);
-            searchOptionsPanel.Controls.Add(searchRegexCheck);
+            searchOptionsPanel.Controls.Add(searchCaseCheck, 0, 0);
+            searchOptionsPanel.Controls.Add(searchWholeWordCheck, 1, 0);
+            searchOptionsPanel.Controls.Add(searchRegexCheck, 2, 0);
             searchResults = new ListBox();
             searchResults.Dock = DockStyle.Fill;
             searchResults.BorderStyle = BorderStyle.None;
             searchResults.Font = MakeUiFont(9.4f, FontStyle.Regular);
             searchResults.ItemHeight = 30;
             searchResults.IntegralHeight = false;
+            searchResults.Margin = new Padding(2, 0, 2, 0);
             searchResults.SelectedIndexChanged += delegate { if (!updatingSearchResults) JumpToSearchHit(searchResults.SelectedIndex); };
-            searchLayout.Controls.Add(searchBox, 0, 0);
-            searchLayout.Controls.Add(searchButton, 1, 0);
-            searchLayout.Controls.Add(searchAllButton, 2, 0);
-            searchLayout.Controls.Add(replaceBox, 0, 1);
-            searchLayout.Controls.Add(replaceButton, 1, 1);
-            searchLayout.Controls.Add(replaceAllButton, 2, 1);
-            searchLayout.Controls.Add(searchOptionsPanel, 0, 2);
-            searchLayout.SetColumnSpan(searchOptionsPanel, 3);
-            searchLayout.Controls.Add(searchResults, 0, 3);
-            searchLayout.SetColumnSpan(searchResults, 3);
-            searchPage.Controls.Add(searchLayout);
+
+            searchControlsLayout.Controls.Add(searchBoxHost, 0, 0);
+            searchControlsLayout.SetColumnSpan(searchBoxHost, 2);
+            searchControlsLayout.Controls.Add(searchButton, 0, 1);
+            searchControlsLayout.Controls.Add(searchAllButton, 1, 1);
+            searchControlsLayout.Controls.Add(replaceBoxHost, 0, 2);
+            searchControlsLayout.SetColumnSpan(replaceBoxHost, 2);
+            searchControlsLayout.Controls.Add(replaceButton, 0, 3);
+            searchControlsLayout.Controls.Add(replaceAllButton, 1, 3);
+            searchControlsLayout.Controls.Add(searchOptionsPanel, 0, 4);
+            searchControlsLayout.SetColumnSpan(searchOptionsPanel, 2);
+            searchCard.Controls.Add(searchControlsLayout);
+
+            searchPageLayout.Controls.Add(searchCard, 0, 0);
+            searchPageLayout.Controls.Add(searchResults, 0, 1);
+            searchPage.Controls.Add(searchPageLayout);
 
             navigationTabs.TabPages.Add(filesPage);
             navigationTabs.TabPages.Add(outlinePage);
@@ -457,6 +599,14 @@ namespace MDreader
 
             previewPanel.Controls.Add(preview);
             previewPanel.Controls.Add(modernPreview);
+
+            collapsedNavigationToggleButton = new NavigationToggleButton();
+            collapsedNavigationToggleButton.NavigationVisible = false;
+            collapsedNavigationToggleButton.Location = new Point(12, 12);
+            collapsedNavigationToggleButton.Size = new Size(40, 32);
+            collapsedNavigationToggleButton.Visible = false;
+            collapsedNavigationToggleButton.Click += delegate { TogglePreviewMode(); };
+            navigationToolTip.SetToolTip(collapsedNavigationToggleButton, "显示导航栏  F5");
 
             middleSplitter = new Splitter();
             middleSplitter.Dock = DockStyle.Left;
@@ -495,6 +645,8 @@ namespace MDreader
             workspace.Controls.Add(editorPanel);
             workspace.Controls.Add(leftSplitter);
             workspace.Controls.Add(outlinePanel);
+            workspace.Controls.Add(collapsedNavigationToggleButton);
+            collapsedNavigationToggleButton.BringToFront();
             editorPanel.Visible = false;
             middleSplitter.Visible = false;
 
@@ -520,6 +672,22 @@ namespace MDreader
         private string Sample()
         {
             return "# MDreader\r\n\r\n[TOC]\r\n\r\n欢迎使用 MDreader。当前界面是左侧导航器 + 右侧连续渲染编辑视图；点击右侧正文里的某一行即可就地编辑 Markdown 源码，其它内容保持渲染。\r\n\r\n## 常用能力\r\n\r\n- 在文件页管理工作区文档：新建、重命名、删除、拖拽移动和自动刷新\r\n- 在大纲页点击标题跳转\r\n- 在搜索页查找、替换、正则、整词和大小写匹配\r\n- 粘贴或拖入图片，资源会自动放进文档资源目录\r\n- 导出 HTML 或 PDF\r\n\r\n| 能力 | 状态 |\r\n| --- | --- |\r\n| 连续渲染编辑 | 已支持 |\r\n| 表格与任务列表 | 已支持 |\r\n| MathJax / Mermaid | 在线渲染 |\r\n\r\n- [x] 点击这一行试试当前行编辑\r\n- [ ] 继续补齐 Typora 式结构化所见即所得\r\n\r\n```mermaid\r\ngraph TD\r\nA[打开文档] --> B[连续渲染]\r\nB --> C[当前行编辑]\r\n```\r\n";
+        }
+
+        private void ConfigureInitialWindowBounds()
+        {
+            Rectangle workingArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int horizontalMargin = Math.Min(48, Math.Max(16, workingArea.Width / 20));
+            int verticalMargin = Math.Min(48, Math.Max(16, workingArea.Height / 20));
+            int initialWidth = Math.Min(1480, Math.Max(1, workingArea.Width - horizontalMargin));
+            int initialHeight = Math.Min(920, Math.Max(1, workingArea.Height - verticalMargin));
+
+            MinimumSize = new Size(Math.Min(760, initialWidth), Math.Min(520, initialHeight));
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(initialWidth, initialHeight);
+            Location = new Point(
+                workingArea.Left + Math.Max(0, (workingArea.Width - initialWidth) / 2),
+                workingArea.Top + Math.Max(0, (workingArea.Height - initialHeight) / 2));
         }
 
         private MenuStrip BuildMenu()
@@ -551,6 +719,7 @@ namespace MDreader
             edit.DropDownItems.Add(MakeItem("替换", Keys.Control | Keys.H, delegate { ReplaceText(); }));
             edit.DropDownItems.Add(new ToolStripSeparator());
             edit.DropDownItems.Add(MakeItem("撤销", Keys.Control | Keys.Z, delegate { UndoText(); }));
+            edit.DropDownItems.Add(MakeItem("重做", Keys.Control | Keys.Y, delegate { RedoText(); }));
             edit.DropDownItems.Add(MakeItem("剪切", Keys.Control | Keys.X, delegate { CutText(); }));
             edit.DropDownItems.Add(MakeItem("复制", Keys.Control | Keys.C, delegate { CopyText(); }));
             edit.DropDownItems.Add(MakeItem("粘贴", Keys.Control | Keys.V, delegate { PasteText(); }));
@@ -573,7 +742,7 @@ namespace MDreader
             view.DropDownItems.Add(MakeItem("刷新预览", Keys.Control | Keys.R, delegate { RenderAllNow(); }));
             view.DropDownItems.Add(MakeItem("专注模式", Keys.Control | Keys.Shift | Keys.F, delegate { ToggleFocusMode(); }));
             view.DropDownItems.Add(MakeItem("打字机模式", Keys.Control | Keys.Shift | Keys.T, delegate { ToggleTypewriterMode(); }));
-            view.DropDownItems.Add(MakeItem("自动补全符号", Keys.Control | Keys.Shift | Keys.A, delegate { ToggleAutoPairing(); }));
+            view.DropDownItems.Add(MakeItem("代码符号自动补全", Keys.Control | Keys.Shift | Keys.A, delegate { ToggleAutoPairing(); }));
             view.DropDownItems.Add(new ToolStripSeparator());
             view.DropDownItems.Add(MakeItem("放大内容", Keys.Control | Keys.Oemplus, delegate { AdjustZoom(10); }));
             view.DropDownItems.Add(MakeItem("缩小内容", Keys.Control | Keys.OemMinus, delegate { AdjustZoom(-10); }));
@@ -586,7 +755,53 @@ namespace MDreader
             menu.Items.Add(table);
             menu.Items.Add(view);
             menu.Items.Add(styles);
+            menu.Items.Add(new ToolStripSeparator());
+            undoToolbarButton = MakeHistoryToolbarButton(false, "撤销上一步  Ctrl+Z", delegate { UndoText(); });
+            redoToolbarButton = MakeHistoryToolbarButton(true, "重做上一步  Ctrl+Y", delegate { RedoText(); });
+            menu.Items.Add(undoToolbarButton);
+            menu.Items.Add(redoToolbarButton);
+            UpdateHistoryButtons();
             return menu;
+        }
+
+        private ToolStripButton MakeHistoryToolbarButton(bool redo, string toolTip, EventHandler click)
+        {
+            var button = new ToolStripButton();
+            button.AutoSize = false;
+            button.Size = new Size(34, 30);
+            button.DisplayStyle = ToolStripItemDisplayStyle.Image;
+            button.ImageScaling = ToolStripItemImageScaling.None;
+            button.Margin = new Padding(1, 0, 1, 0);
+            button.ToolTipText = toolTip;
+            button.AccessibleName = redo ? "重做" : "撤销";
+            button.Tag = redo;
+            button.Click += click;
+            return button;
+        }
+
+        private Bitmap CreateHistoryArrowImage(bool redo, Color color)
+        {
+            Bitmap bitmap = new Bitmap(20, 20);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            using (Pen pen = new Pen(color, 1.7f))
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                if (!redo)
+                {
+                    graphics.DrawArc(pen, new Rectangle(4, 5, 12, 11), 205, 245);
+                    graphics.DrawLine(pen, 4, 8, 4, 3);
+                    graphics.DrawLine(pen, 4, 8, 9, 8);
+                }
+                else
+                {
+                    graphics.DrawArc(pen, new Rectangle(4, 5, 12, 11), 90, 245);
+                    graphics.DrawLine(pen, 16, 8, 16, 3);
+                    graphics.DrawLine(pen, 16, 8, 11, 8);
+                }
+            }
+            return bitmap;
         }
 
         private ToolStripMenuItem BuildMarkdownStyleMenu()
@@ -625,6 +840,7 @@ namespace MDreader
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (keyData == (Keys.Control | Keys.A) && IsPreviewFocused()) { SelectAllText(); return true; }
             if (keyData == (Keys.Control | Keys.Add) || keyData == (Keys.Control | Keys.Oemplus)) { AdjustZoom(10); return true; }
             if (keyData == (Keys.Control | Keys.Subtract) || keyData == (Keys.Control | Keys.OemMinus)) { AdjustZoom(-10); return true; }
             if (keyData == (Keys.Control | Keys.D0) || keyData == (Keys.Control | Keys.NumPad0)) { SetZoom(120); return true; }
@@ -643,6 +859,12 @@ namespace MDreader
             if (keyData == (Keys.Control | Keys.Shift | Keys.B)) { ShowBackupHistory(); return true; }
             if (keyData == (Keys.Control | Keys.W)) { CloseCurrentDocument(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private bool IsPreviewFocused()
+        {
+            return (modernPreview != null && modernPreview.ContainsFocus) ||
+                (preview != null && preview.ContainsFocus);
         }
         private void PickOpenFile()
         {
@@ -754,6 +976,7 @@ namespace MDreader
                 RenderAllNow();
                 ApplyEditorHighlighting();
                 UpdateStatus();
+                UpdateHistoryButtons();
                 SaveSession();
             }
             finally
@@ -825,19 +1048,117 @@ namespace MDreader
             if (navigationTabs == null || e.Index < 0 || e.Index >= navigationTabs.TabPages.Count) return;
             bool selected = e.Index == navigationTabs.SelectedIndex;
             Color baseBack = darkMode ? Color.FromArgb(13, 19, 27) : Color.FromArgb(238, 242, 246);
-            Color back = selected ? (darkMode ? Color.FromArgb(18, 27, 38) : Color.White) : baseBack;
+            Color back = selected ? (darkMode ? Color.FromArgb(24, 45, 48) : Color.FromArgb(226, 242, 239)) : baseBack;
             Color fore = selected ? (darkMode ? Color.FromArgb(235, 241, 248) : Color.FromArgb(24, 32, 41)) : (darkMode ? Color.FromArgb(142, 154, 170) : Color.FromArgb(74, 86, 101));
-            Color border = darkMode ? Color.FromArgb(25, 36, 48) : Color.FromArgb(196, 207, 220);
             Color accent = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
             using (var brush = new SolidBrush(baseBack)) e.Graphics.FillRectangle(brush, e.Bounds);
-            Rectangle tabRect = new Rectangle(e.Bounds.Left + 1, e.Bounds.Top + 3, e.Bounds.Width - 2, e.Bounds.Height - 4);
-            using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, tabRect);
-            using (var pen = new Pen(border)) e.Graphics.DrawLine(pen, tabRect.Left, tabRect.Bottom - 1, tabRect.Right - 1, tabRect.Bottom - 1);
-            if (selected)
+            Rectangle tabRect = Rectangle.Inflate(e.Bounds, -4, -4);
+            using (GraphicsPath path = FluentGeometry.RoundedRectangle(tabRect, 8))
+            using (var brush = new SolidBrush(back))
             {
-                using (var pen = new Pen(accent, 2f)) e.Graphics.DrawLine(pen, tabRect.Left + 8, tabRect.Bottom - 2, tabRect.Right - 8, tabRect.Bottom - 2);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.FillPath(brush, path);
+                if (selected)
+                {
+                    using (var pen = new Pen(FluentGeometry.Blend(accent, back, 0.48f))) e.Graphics.DrawPath(pen, path);
+                }
             }
             TextRenderer.DrawText(e.Graphics, navigationTabs.TabPages[e.Index].Text, navigationTabs.Font, tabRect, fore, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        private ImageList CreateFileTreeImageList()
+        {
+            ImageList images = new ImageList();
+            images.ColorDepth = ColorDepth.Depth32Bit;
+            images.ImageSize = new Size(16, 16);
+            images.TransparentColor = Color.Transparent;
+            images.Images.Add("workspace", DrawTreeIcon("workspace"));
+            images.Images.Add("recent", DrawTreeIcon("recent"));
+            images.Images.Add("folder", DrawTreeIcon("folder"));
+            images.Images.Add("file", DrawTreeIcon("file"));
+            images.Images.Add("info", DrawTreeIcon("info"));
+            return images;
+        }
+
+        private Bitmap DrawTreeIcon(string kind)
+        {
+            Bitmap bitmap = new Bitmap(16, 16);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                Color accent = Color.FromArgb(58, 174, 162);
+                Color muted = Color.FromArgb(120, 137, 156);
+                if (kind == "folder")
+                {
+                    using (GraphicsPath path = new GraphicsPath())
+                    {
+                        path.AddPolygon(new[] { new Point(1, 5), new Point(6, 5), new Point(7, 7), new Point(15, 7), new Point(14, 14), new Point(1, 14) });
+                        using (SolidBrush brush = new SolidBrush(Color.FromArgb(210, 167, 91))) graphics.FillPath(brush, path);
+                    }
+                }
+                else if (kind == "file")
+                {
+                    using (Pen pen = new Pen(muted, 1.25f))
+                    {
+                        graphics.DrawRectangle(pen, 3, 1, 9, 13);
+                        graphics.DrawLine(pen, 5, 6, 10, 6);
+                        graphics.DrawLine(pen, 5, 9, 10, 9);
+                    }
+                }
+                else if (kind == "recent")
+                {
+                    using (Pen pen = new Pen(muted, 1.5f))
+                    {
+                        graphics.DrawEllipse(pen, 2, 2, 12, 12);
+                        graphics.DrawLine(pen, 8, 4, 8, 8);
+                        graphics.DrawLine(pen, 8, 8, 11, 10);
+                    }
+                }
+                else if (kind == "workspace")
+                {
+                    using (Pen pen = new Pen(accent, 1.5f))
+                    {
+                        graphics.DrawRectangle(pen, 2, 3, 12, 10);
+                        graphics.DrawLine(pen, 5, 1, 11, 1);
+                    }
+                }
+                else
+                {
+                    using (SolidBrush brush = new SolidBrush(muted)) graphics.FillEllipse(brush, 6, 6, 4, 4);
+                }
+            }
+            return bitmap;
+        }
+
+        private void DrawFileTreeNode(object sender, DrawTreeNodeEventArgs e)
+        {
+            if (fileTree == null || e.Node == null) return;
+            bool selected = (e.State & TreeNodeStates.Selected) != 0;
+            bool section = e.Node.Parent == null && (e.Node.Name == "recent" || e.Node.Name == "workspace");
+            Color background = darkMode ? Color.FromArgb(13, 19, 27) : Color.FromArgb(238, 242, 246);
+            Color selectedBack = darkMode ? Color.FromArgb(25, 54, 57) : Color.FromArgb(216, 238, 235);
+            Color text = darkMode ? Color.FromArgb(214, 223, 234) : Color.FromArgb(37, 48, 61);
+            Color muted = darkMode ? Color.FromArgb(144, 158, 176) : Color.FromArgb(91, 106, 124);
+            Rectangle row = new Rectangle(Math.Max(2, e.Bounds.Left - 23), e.Bounds.Top + 1, Math.Max(10, fileTree.ClientSize.Width - Math.Max(2, e.Bounds.Left - 23) - 5), Math.Max(20, e.Bounds.Height - 2));
+            using (SolidBrush clear = new SolidBrush(background)) e.Graphics.FillRectangle(clear, new Rectangle(e.Bounds.Left, e.Bounds.Top, Math.Max(1, fileTree.ClientSize.Width - e.Bounds.Left), e.Bounds.Height));
+            if (selected)
+            {
+                using (GraphicsPath path = FluentGeometry.RoundedRectangle(row, 6))
+                using (SolidBrush brush = new SolidBrush(selectedBack))
+                {
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    e.Graphics.FillPath(brush, path);
+                }
+            }
+            Font font = section && outlineBoldFont != null ? outlineBoldFont : fileTree.Font;
+            Color fore = section ? (selected ? text : muted) : text;
+            Rectangle textBounds = new Rectangle(e.Bounds.Left + 2, e.Bounds.Top, Math.Max(10, fileTree.ClientSize.Width - e.Bounds.Left - 8), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, e.Node.Text, font, textBounds, fore, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if (section)
+            {
+                Color divider = darkMode ? Color.FromArgb(31, 43, 57) : Color.FromArgb(207, 216, 226);
+                using (Pen pen = new Pen(divider)) e.Graphics.DrawLine(pen, row.Left + 2, row.Bottom, row.Right - 2, row.Bottom);
+            }
         }
 
         private Rectangle GetTabCloseRect(int index)
@@ -1113,23 +1434,57 @@ namespace MDreader
 
         private TreeNode CreateWorkspaceRootNode(string directory)
         {
-            string rootName = Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            if (string.IsNullOrWhiteSpace(rootName)) rootName = directory;
-            TreeNode workspaceRoot = new TreeNode(rootName);
+            TreeNode workspaceRoot = new TreeNode("工作区文件");
+            workspaceRoot.Name = "workspace";
+            workspaceRoot.ImageKey = "workspace";
+            workspaceRoot.SelectedImageKey = "workspace";
             workspaceRoot.ToolTipText = directory;
             return workspaceRoot;
+        }
+
+        private void UpdateWorkspaceHeader(string directory)
+        {
+            if (workspaceNameLabel == null || workspacePathLabel == null) return;
+            string clean = string.IsNullOrWhiteSpace(directory) ? string.Empty : directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string name = string.IsNullOrWhiteSpace(clean) ? "未选择文件夹" : Path.GetFileName(clean);
+            if (string.IsNullOrWhiteSpace(name)) name = clean;
+            workspaceNameLabel.Text = name;
+            workspaceNameLabel.Tag = directory;
+            workspacePathLabel.Text = string.IsNullOrWhiteSpace(directory) ? "请选择 Markdown 工作区" : CompactWorkspacePath(directory);
+            workspacePathLabel.Tag = directory;
+            if (workspaceToolTip != null)
+            {
+                workspaceToolTip.SetToolTip(workspaceNameLabel, directory ?? string.Empty);
+                workspaceToolTip.SetToolTip(workspacePathLabel, directory ?? string.Empty);
+            }
+        }
+
+        private string CompactWorkspacePath(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory)) return string.Empty;
+            string clean = directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string root = Path.GetPathRoot(clean) ?? string.Empty;
+            string leaf = Path.GetFileName(clean);
+            string parent = Path.GetFileName(Path.GetDirectoryName(clean) ?? string.Empty);
+            if (clean.Length <= 38 || string.IsNullOrWhiteSpace(leaf)) return clean;
+            if (string.IsNullOrWhiteSpace(parent)) return root + "…\\" + leaf;
+            return root + "…\\" + parent + "\\" + leaf;
         }
 
         private void ShowFileTreeMessage(string message)
         {
             if (fileTree == null) return;
+            UpdateWorkspaceHeader(GetCurrentWorkspaceDirectory());
             updatingFileList = true;
             SetControlRedraw(fileTree, false);
             try
             {
                 fileTree.BeginUpdate();
                 fileTree.Nodes.Clear();
-                fileTree.Nodes.Add(new TreeNode(message));
+                TreeNode messageNode = new TreeNode(message);
+                messageNode.ImageKey = "info";
+                messageNode.SelectedImageKey = "info";
+                fileTree.Nodes.Add(messageNode);
             }
             finally
             {
@@ -1143,19 +1498,20 @@ namespace MDreader
         private void ShowFileTreeLoading(string directory)
         {
             if (fileTree == null) return;
+            UpdateWorkspaceHeader(directory);
             updatingFileList = true;
             SetControlRedraw(fileTree, false);
             try
             {
                 fileTree.BeginUpdate();
                 fileTree.Nodes.Clear();
-                TreeNode recentRoot = new TreeNode("最近文件");
+                TreeNode recentRoot = CreateRecentRootNode();
                 fileTree.Nodes.Add(recentRoot);
                 AddRecentFilesToTree(recentRoot);
                 TreeNode workspaceRoot = CreateWorkspaceRootNode(directory);
-                workspaceRoot.Nodes.Add(new TreeNode("正在加载..."));
+                workspaceRoot.Nodes.Add(CreateInfoTreeNode("正在加载..."));
                 fileTree.Nodes.Add(workspaceRoot);
-                recentRoot.Expand();
+                recentRoot.Collapse();
                 workspaceRoot.Expand();
             }
             finally
@@ -1170,13 +1526,14 @@ namespace MDreader
         private void ApplyFileTreeSnapshot(WorkspaceFileListSnapshot snapshot)
         {
             if (fileTree == null || snapshot == null) return;
+            UpdateWorkspaceHeader(snapshot.Directory);
             updatingFileList = true;
             SetControlRedraw(fileTree, false);
             try
             {
                 fileTree.BeginUpdate();
                 fileTree.Nodes.Clear();
-                TreeNode recentRoot = new TreeNode("最近文件");
+                TreeNode recentRoot = CreateRecentRootNode();
                 fileTree.Nodes.Add(recentRoot);
                 AddRecentFilesToTree(recentRoot);
                 TreeNode workspaceRoot = CreateWorkspaceRootNode(snapshot.Directory);
@@ -1189,10 +1546,11 @@ namespace MDreader
                     TreeNode node = AddFileToWorkspaceTree(workspaceRoot, snapshot.Directory, files[i]);
                     if (!string.IsNullOrWhiteSpace(currentFile) && string.Equals(files[i], currentFile, StringComparison.OrdinalIgnoreCase)) selectedNode = node;
                 }
-                if (files.Count == 0) workspaceRoot.Nodes.Add(new TreeNode("当前工作区没有 Markdown 文档"));
-                if (snapshot.Truncated) workspaceRoot.Nodes.Add(new TreeNode("仅显示前 1000 个文档"));
+                workspaceRoot.Text = "工作区文件  ·  " + files.Count.ToString();
+                if (files.Count == 0) workspaceRoot.Nodes.Add(CreateInfoTreeNode("当前工作区没有 Markdown 文档"));
+                if (snapshot.Truncated) workspaceRoot.Nodes.Add(CreateInfoTreeNode("仅显示前 1000 个文档"));
 
-                recentRoot.Expand();
+                recentRoot.Collapse();
                 workspaceRoot.Expand();
                 if (selectedNode != null)
                 {
@@ -1219,10 +1577,30 @@ namespace MDreader
                 TreeNode node = new TreeNode(Path.GetFileName(path));
                 node.Tag = path;
                 node.ToolTipText = path;
+                node.ImageKey = "file";
+                node.SelectedImageKey = "file";
                 root.Nodes.Add(node);
                 count++;
             }
-            if (count == 0) root.Nodes.Add(new TreeNode("暂无最近文件"));
+            if (count == 0) root.Nodes.Add(CreateInfoTreeNode("暂无最近文件"));
+            root.Text = "最近文件  ·  " + count.ToString();
+        }
+
+        private TreeNode CreateRecentRootNode()
+        {
+            TreeNode node = new TreeNode("最近文件");
+            node.Name = "recent";
+            node.ImageKey = "recent";
+            node.SelectedImageKey = "recent";
+            return node;
+        }
+
+        private TreeNode CreateInfoTreeNode(string text)
+        {
+            TreeNode node = new TreeNode(text);
+            node.ImageKey = "info";
+            node.SelectedImageKey = "info";
+            return node;
         }
 
         private TreeNode AddFileToWorkspaceTree(TreeNode root, string directory, string path)
@@ -1240,6 +1618,8 @@ namespace MDreader
                 {
                     child = new TreeNode(parts[i]);
                     child.ToolTipText = folderPath;
+                    child.ImageKey = "folder";
+                    child.SelectedImageKey = "folder";
                     parent.Nodes.Add(child);
                 }
                 parent = child;
@@ -1248,6 +1628,8 @@ namespace MDreader
             TreeNode fileNode = new TreeNode(name);
             fileNode.Tag = path;
             fileNode.ToolTipText = path;
+            fileNode.ImageKey = "file";
+            fileNode.SelectedImageKey = "file";
             parent.Nodes.Add(fileNode);
             return fileNode;
         }
@@ -1348,6 +1730,45 @@ namespace MDreader
             string path = node == null ? null : node.Tag as string;
             if (string.IsNullOrWhiteSpace(path)) return;
             OpenFile(path);
+        }
+
+        private async void OpenWikiLink(string rawTarget)
+        {
+            string target = (rawTarget ?? string.Empty).Trim();
+            if (target.Length == 0) return;
+            int headingIndex = target.IndexOf('#');
+            if (headingIndex >= 0) target = target.Substring(0, headingIndex).Trim();
+            if (target.Length == 0)
+            {
+                MessageBox.Show(this, "当前版本需要在 # 标题前写明文档名。", "内部链接", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string workspace = GetCurrentWorkspaceDirectory();
+            string sourceFile = currentFile;
+            string resolved = null;
+            try
+            {
+                resolved = await Task.Factory.StartNew(delegate { return ResolveWikiLinkPath(target, sourceFile, workspace); });
+            }
+            catch
+            {
+                resolved = null;
+            }
+            if (IsDisposed) return;
+            if (string.IsNullOrWhiteSpace(resolved))
+            {
+                MessageBox.Show(this, "找不到内部链接对应的文档：\r\n" + rawTarget + "\r\n\r\n请确认文件位于当前工作区，且名称与链接一致。", "内部链接", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            OpenFile(resolved);
+        }
+
+        private string ResolveWikiLinkPath(string target, string sourceFile, string workspace)
+        {
+            bool truncated;
+            List<string> files = CollectWorkspaceDocumentFiles(workspace, 5000, out truncated, System.Threading.CancellationToken.None);
+            return WikiLinkResolver.Resolve(target, sourceFile, workspace, files);
         }
 
         private void OnFileTreeItemDrag(object sender, ItemDragEventArgs e)
@@ -2346,9 +2767,24 @@ namespace MDreader
 
         private async void UndoText()
         {
-            if (await TryRunPreviewEditorCommandAsync("undo", string.Empty)) return;
-            if (RestoreEditorUndoSnapshot()) return;
-            if (editor.CanUndo) editor.Undo();
+            if (await TryRunPreviewEditorCommandAsync("undo", string.Empty))
+            {
+                BeginInvoke(new MethodInvoker(UpdateHistoryButtons));
+                return;
+            }
+            if (!RestoreEditorUndoSnapshot() && editor.CanUndo) editor.Undo();
+            UpdateHistoryButtons();
+        }
+
+        private async void RedoText()
+        {
+            if (await TryRunPreviewEditorCommandAsync("redo", string.Empty))
+            {
+                BeginInvoke(new MethodInvoker(UpdateHistoryButtons));
+                return;
+            }
+            if (!RestoreEditorRedoSnapshot() && editor.CanRedo) editor.Redo();
+            UpdateHistoryButtons();
         }
 
         private async void CutText()
@@ -2384,6 +2820,15 @@ namespace MDreader
         private async void SelectAllText()
         {
             if (await TryRunPreviewEditorCommandAsync("selectAll", string.Empty)) return;
+            if (preview != null && preview.Visible && preview.Document != null)
+            {
+                try
+                {
+                    preview.Document.ExecCommand("SelectAll", false, null);
+                    return;
+                }
+                catch { }
+            }
             editor.SelectAll();
         }
 
@@ -2483,6 +2928,15 @@ namespace MDreader
             if (first <= 0 || second <= first) return;
             string command = message.Substring(0, first);
             WriteInteractionTestTrace("preview-message " + command);
+            if (string.Equals(command, "wikilink", StringComparison.Ordinal))
+            {
+                string wikiEncoded = message.Substring(second + 1);
+                string wikiTarget;
+                try { wikiTarget = Uri.UnescapeDataString(wikiEncoded); }
+                catch { wikiTarget = wikiEncoded; }
+                OpenWikiLink(wikiTarget);
+                return;
+            }
             bool switchEdit = command.StartsWith("switch:", StringComparison.Ordinal);
             bool insertLineEdit = command.StartsWith("insertline:", StringComparison.Ordinal);
             bool deleteBlankEdit = command.StartsWith("deleteblank:", StringComparison.Ordinal);
@@ -2494,7 +2948,8 @@ namespace MDreader
             bool tableDeleteRowsEdit = command.StartsWith("tabledeleterows:", StringComparison.Ordinal);
             bool tableDeleteColumnsEdit = command.StartsWith("tabledeletecolumns:", StringComparison.Ordinal);
             bool undoEdit = string.Equals(command, "undo", StringComparison.Ordinal);
-            bool rerender = string.Equals(command, "finish", StringComparison.Ordinal) || string.Equals(command, "save", StringComparison.Ordinal) || switchEdit || insertLineEdit || deleteBlankEdit || tableAppendRowEdit || tableAppendColumnEdit || tableMoveRowEdit || tableMoveColumnEdit || tableCellEdit || tableDeleteRowsEdit || tableDeleteColumnsEdit || undoEdit;
+            bool redoEdit = string.Equals(command, "redo", StringComparison.Ordinal);
+            bool rerender = string.Equals(command, "finish", StringComparison.Ordinal) || string.Equals(command, "save", StringComparison.Ordinal) || switchEdit || insertLineEdit || deleteBlankEdit || tableAppendRowEdit || tableAppendColumnEdit || tableMoveRowEdit || tableMoveColumnEdit || tableCellEdit || tableDeleteRowsEdit || tableDeleteColumnsEdit || undoEdit || redoEdit;
             if (!rerender && !string.Equals(command, "autosync", StringComparison.Ordinal)) return;
             if (switchEdit)
             {
@@ -2530,6 +2985,11 @@ namespace MDreader
             if (undoEdit)
             {
                 RestoreEditorUndoSnapshot();
+                return;
+            }
+            if (redoEdit)
+            {
+                RestoreEditorRedoSnapshot();
                 return;
             }
             if (tableAppendRowEdit)
@@ -2586,24 +3046,40 @@ namespace MDreader
             catch { }
         }
 
-        private void RecordEditorUndoSnapshot()
+        private void RecordEditorUndoSnapshot(bool clearRedo = true)
         {
-            if (editor == null) return;
+            if (editor == null || activeDocument == null) return;
             string text = editor.Text ?? string.Empty;
-            if (editorUndoSnapshots.Count > 0 && string.Equals(editorUndoSnapshots.Peek().Text ?? string.Empty, text, StringComparison.Ordinal)) return;
-            editorUndoSnapshots.Push(new EditorUndoSnapshot { Text = text, SelectionStart = editor.SelectionStart });
-            while (editorUndoSnapshots.Count > 80)
+            Stack<EditorUndoSnapshot> undo = activeDocument.UndoSnapshots;
+            if (undo.Count > 0 && string.Equals(undo.Peek().Text ?? string.Empty, text, StringComparison.Ordinal)) return;
+            undo.Push(new EditorUndoSnapshot { Text = text, SelectionStart = editor.SelectionStart });
+            if (clearRedo) activeDocument.RedoSnapshots.Clear();
+            while (undo.Count > 80)
             {
-                var snapshots = editorUndoSnapshots.ToArray();
-                editorUndoSnapshots.Clear();
-                for (int i = snapshots.Length - 2; i >= 0; i--) editorUndoSnapshots.Push(snapshots[i]);
+                var snapshots = undo.ToArray();
+                undo.Clear();
+                for (int i = snapshots.Length - 2; i >= 0; i--) undo.Push(snapshots[i]);
             }
+            UpdateHistoryButtons();
         }
 
         private bool RestoreEditorUndoSnapshot()
         {
-            if (editor == null || editorUndoSnapshots.Count == 0) return false;
-            EditorUndoSnapshot snapshot = editorUndoSnapshots.Pop();
+            if (editor == null || activeDocument == null || activeDocument.UndoSnapshots.Count == 0) return false;
+            activeDocument.RedoSnapshots.Push(new EditorUndoSnapshot { Text = editor.Text ?? string.Empty, SelectionStart = editor.SelectionStart });
+            return ApplyEditorHistorySnapshot(activeDocument.UndoSnapshots.Pop());
+        }
+
+        private bool RestoreEditorRedoSnapshot()
+        {
+            if (editor == null || activeDocument == null || activeDocument.RedoSnapshots.Count == 0) return false;
+            RecordEditorUndoSnapshot(false);
+            return ApplyEditorHistorySnapshot(activeDocument.RedoSnapshots.Pop());
+        }
+
+        private bool ApplyEditorHistorySnapshot(EditorUndoSnapshot snapshot)
+        {
+            if (editor == null || snapshot == null) return false;
             formattingEditor = true;
             try
             {
@@ -2621,7 +3097,17 @@ namespace MDreader
             RenderAllNow();
             ApplyEditorHighlighting();
             UpdateStatus();
+            UpdateHistoryButtons();
             return true;
+        }
+
+        private void UpdateHistoryButtons()
+        {
+            bool hasDocument = activeDocument != null;
+            bool canUndo = hasDocument && (activeDocument.UndoSnapshots.Count > 0 || (editor != null && editor.CanUndo));
+            bool canRedo = hasDocument && (activeDocument.RedoSnapshots.Count > 0 || (editor != null && editor.CanRedo));
+            if (undoToolbarButton != null) undoToolbarButton.Enabled = canUndo;
+            if (redoToolbarButton != null) redoToolbarButton.Enabled = canRedo;
         }
         private void AppendPreviewTableRow(int id, string source)
         {
@@ -2825,6 +3311,8 @@ namespace MDreader
             }
             if (block == null) return;
 
+            RecordEditorUndoSnapshot();
+
             var lines = new List<string>(editor.Lines);
             if (editor.TextLength == 0 && lines.Count == 1 && lines[0].Length == 0) lines.Clear();
             if (block.StartLine < 0 || block.StartLine >= lines.Count) return;
@@ -2868,13 +3356,16 @@ namespace MDreader
             }
             if (block == null) return;
 
+            string normalized = NormalizeMarkdownNewlines(source ?? string.Empty);
+            string previousSource = NormalizeMarkdownNewlines(block.Source ?? string.Empty);
+            if (!string.Equals(previousSource, normalized, StringComparison.Ordinal)) RecordEditorUndoSnapshot();
+
             var lines = new List<string>(editor.Lines);
             if (editor.TextLength == 0 && lines.Count == 1 && lines[0].Length == 0) lines.Clear();
             if (block.StartLine < 0 || block.StartLine > lines.Count) return;
             int removeCount = Math.Max(0, Math.Min(lines.Count - block.StartLine, block.EndLine - block.StartLine + 1));
             if (removeCount > 0) lines.RemoveRange(block.StartLine, removeCount);
 
-            string normalized = NormalizeMarkdownNewlines(source ?? string.Empty);
             string[] insertedLines = normalized.Length > 0 ? normalized.Split('\n') : new string[] { string.Empty };
             lines.InsertRange(block.StartLine, insertedLines);
             block.Source = normalized.Replace("\n", Environment.NewLine);
@@ -3089,12 +3580,15 @@ namespace MDreader
         {
             return "<script>" +
                 "window.MathJax={" +
-                "tex:{inlineMath:[[\"\\\\(\",\"\\\\)\"],[\"$\",\"$\"]],displayMath:[[\"\\\\[\",\"\\\\]\"],[\"$$\",\"$$\"]],processEscapes:true}," +
+                "loader:{load:[\"[tex]/mathtools\",\"[tex]/mhchem\",\"[tex]/physics\",\"[tex]/color\",\"[tex]/html\"]}," +
+                "tex:{packages:{\"[+]\":[\"mathtools\",\"mhchem\",\"physics\",\"color\",\"html\"]}," +
+                "inlineMath:[[\"\\\\(\",\"\\\\)\"],[\"$\",\"$\"]],displayMath:[[\"\\\\[\",\"\\\\]\"],[\"$$\",\"$$\"]]," +
+                "processEscapes:true,processEnvironments:true,processRefs:true,tags:\"ams\"}," +
                 "options:{skipHtmlTags:[\"script\",\"noscript\",\"style\",\"textarea\",\"pre\",\"code\"]}," +
                 "chtml:{scale:1,matchFontHeight:false}" +
                 "};" +
                 "</script>" +
-                "<script async src=\"https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js\"></script>";
+                "<script async src=\"https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js\"></script>";
         }
 
         private string BuildMermaidScript()
@@ -3320,6 +3814,23 @@ namespace MDreader
                         if (lines[end].Trim() == "$$") break;
                     }
                 }
+                else if (Markdown.IsHtmlBlockStart(lines[i]))
+                {
+                    bool comment = trimmed.StartsWith("<!--", StringComparison.Ordinal);
+                    while (end + 1 < lines.Length)
+                    {
+                        if (comment)
+                        {
+                            end++;
+                            if (lines[end].IndexOf("-->", StringComparison.Ordinal) >= 0) break;
+                        }
+                        else
+                        {
+                            if (string.IsNullOrWhiteSpace(lines[end + 1])) break;
+                            end++;
+                        }
+                    }
+                }
                 else if (IsTableAt(lines, i))
                 {
                     end = i + 1;
@@ -3352,7 +3863,8 @@ namespace MDreader
             string trimmed = first.Trim();
             if (trimmed == "---" && lines.Length > 1) return "metadata";
             if (trimmed.StartsWith("```", StringComparison.Ordinal)) return "codeblock";
-            if (trimmed == "$$") return "mathblock";
+            if (trimmed == "$$" || (trimmed.Length >= 4 && trimmed.StartsWith("$$", StringComparison.Ordinal) && trimmed.EndsWith("$$", StringComparison.Ordinal))) return "mathblock";
+            if (Markdown.IsHtmlBlockStart(first)) return "htmlblock";
             if (lines.Length > 1 && IsPotentialTableRow(lines[0]) && IsTableSeparatorLine(lines[1])) return "table";
             Match heading = Regex.Match(first, @"^(#{1,6})\s+.+$");
             if (heading.Success) return "heading" + heading.Groups[1].Value.Length.ToString(CultureInfo.InvariantCulture);
@@ -3369,6 +3881,7 @@ namespace MDreader
             if (trimmed.Length == 0) return true;
             if (Regex.IsMatch(lines[index], @"^(#{1,6})\s+.+$")) return true;
             if (trimmed.StartsWith("```", StringComparison.Ordinal) || trimmed == "$$") return true;
+            if (Markdown.IsHtmlBlockStart(lines[index])) return true;
             if (Regex.IsMatch(lines[index], @"^\s*([-*+]\s+|\d+\.\s+)") || Regex.IsMatch(lines[index], @"^>\s?")) return true;
             return IsTableAt(lines, index);
         }
@@ -4454,12 +4967,20 @@ namespace MDreader
         }
         private void OnEditorKeyPress(object sender, KeyPressEventArgs e)
         {
-            if (!autoPairing || formattingEditor || char.IsControl(e.KeyChar)) return;
+            if (!autoPairing || formattingEditor || char.IsControl(e.KeyChar) || !IsEditorSelectionInsideCodeFence()) return;
+
+            if (IsClosingPair(e.KeyChar) && editor.SelectionLength == 0 && editor.SelectionStart < editor.TextLength && editor.Text[editor.SelectionStart] == e.KeyChar)
+            {
+                editor.SelectionStart += 1;
+                e.Handled = true;
+                return;
+            }
 
             char close;
             if (TryGetPair(e.KeyChar, out close))
             {
                 int start = editor.SelectionStart;
+                if ((e.KeyChar == '"' || e.KeyChar == '\'') && IsEscapedEditorPosition(start)) return;
                 string selected = editor.SelectedText;
                 formattingEditor = true;
                 editor.SelectedText = e.KeyChar + selected + close;
@@ -4473,12 +4994,6 @@ namespace MDreader
                 UpdateStatus();
                 return;
             }
-
-            if (IsClosingPair(e.KeyChar) && editor.SelectionLength == 0 && editor.SelectionStart < editor.TextLength && editor.Text[editor.SelectionStart] == e.KeyChar)
-            {
-                editor.SelectionStart += 1;
-                e.Handled = true;
-            }
         }
 
         private bool TryGetPair(char open, out char close)
@@ -4491,21 +5006,67 @@ namespace MDreader
                 case '"': close = '"'; return true;
                 case '\'': close = '\''; return true;
                 case '`': close = '`'; return true;
-                case '$': close = '$'; return true;
                 default: close = '\0'; return false;
             }
         }
 
         private bool IsClosingPair(char value)
         {
-            return value == ')' || value == ']' || value == '}' || value == '"' || value == '\'' || value == '`' || value == '$';
+            return value == ')' || value == ']' || value == '}' || value == '"' || value == '\'' || value == '`';
+        }
+
+        private bool IsEscapedEditorPosition(int position)
+        {
+            if (editor == null) return false;
+            int slashes = 0;
+            for (int i = Math.Min(position, editor.TextLength) - 1; i >= 0 && editor.Text[i] == '\\'; i--) slashes++;
+            return slashes % 2 == 1;
+        }
+
+        private bool IsEditorSelectionInsideCodeFence()
+        {
+            if (editor == null) return false;
+            int startRegion = GetCodeFenceRegionAtPosition(editor.Text, editor.SelectionStart);
+            if (startRegion <= 0) return false;
+            int end = Math.Min(editor.TextLength, editor.SelectionStart + editor.SelectionLength);
+            return GetCodeFenceRegionAtPosition(editor.Text, end) == startRegion;
+        }
+
+        private static int GetCodeFenceRegionAtPosition(string text, int position)
+        {
+            string value = text ?? string.Empty;
+            int target = Math.Max(0, Math.Min(position, value.Length));
+            int activeRegion = 0;
+            int nextRegion = 0;
+            int lineStart = 0;
+            while (lineStart <= value.Length)
+            {
+                int newline = value.IndexOf('\n', lineStart);
+                int lineEnd = newline >= 0 ? newline : value.Length;
+                int contentEnd = lineEnd > lineStart && value[lineEnd - 1] == '\r' ? lineEnd - 1 : lineEnd;
+                string line = value.Substring(lineStart, contentEnd - lineStart);
+                bool fence = line.TrimStart().StartsWith("```", StringComparison.Ordinal);
+                if (fence)
+                {
+                    bool openingFence = activeRegion == 0;
+                    if (openingFence) activeRegion = ++nextRegion;
+                    if (target >= lineStart && target <= lineEnd) return 0;
+                    if (!openingFence && target > lineEnd) activeRegion = 0;
+                }
+                else if (target >= lineStart && target <= lineEnd)
+                {
+                    return activeRegion;
+                }
+                if (newline < 0) break;
+                lineStart = newline + 1;
+            }
+            return activeRegion;
         }
 
         private void ToggleFocusMode()
         {
             focusMode = !focusMode;
-            outlinePanel.Visible = !focusMode;
-            if (leftSplitter != null) leftSplitter.Visible = !focusMode;
+            UpdateNavigationVisibility();
             if (statusStrip != null) statusStrip.Visible = !focusMode;
             if (MainMenuStrip != null) MainMenuStrip.Visible = !focusMode;
             editorPanel.Width = focusMode ? Math.Max(680, Width / 2) : 540;
@@ -5080,11 +5641,33 @@ namespace MDreader
         private void TogglePreviewMode()
         {
             previewOnly = !previewOnly;
-            outlinePanel.Visible = !previewOnly;
-            if (leftSplitter != null) leftSplitter.Visible = !previewOnly;
+            UpdateNavigationVisibility();
             editorPanel.Visible = false;
             middleSplitter.Visible = false;
             RenderAllNow();
+        }
+
+        private void UpdateNavigationVisibility()
+        {
+            bool showNavigation = !previewOnly && !focusMode;
+            if (outlinePanel != null) outlinePanel.Visible = showNavigation;
+            if (leftSplitter != null) leftSplitter.Visible = showNavigation;
+            if (navigationToggleButton != null)
+            {
+                navigationToggleButton.NavigationVisible = true;
+                navigationToggleButton.Visible = showNavigation;
+            }
+            if (collapsedNavigationToggleButton != null)
+            {
+                collapsedNavigationToggleButton.NavigationVisible = false;
+                collapsedNavigationToggleButton.Visible = previewOnly && !focusMode;
+                if (collapsedNavigationToggleButton.Visible) collapsedNavigationToggleButton.BringToFront();
+            }
+            if (navigationToolTip != null)
+            {
+                navigationToolTip.SetToolTip(navigationToggleButton, "隐藏导航栏  F5");
+                navigationToolTip.SetToolTip(collapsedNavigationToggleButton, "显示导航栏  F5");
+            }
         }
         private void ToggleTheme()
         {
@@ -5160,6 +5743,12 @@ namespace MDreader
             Color previewBg = darkMode ? Color.FromArgb(13, 17, 23) : Color.FromArgb(238, 242, 246);
             Color splitter = darkMode ? Color.FromArgb(24, 34, 46) : Color.FromArgb(208, 216, 226);
             Color border = darkMode ? Color.FromArgb(25, 36, 48) : Color.FromArgb(196, 207, 220);
+            Color searchCardBg = darkMode ? Color.FromArgb(16, 24, 34) : Color.White;
+            Color searchCardBorder = darkMode ? Color.FromArgb(35, 49, 65) : Color.FromArgb(210, 219, 229);
+            Color searchInputBg = darkMode ? Color.FromArgb(247, 249, 252) : Color.FromArgb(250, 251, 252);
+            Color searchInputText = darkMode ? Color.FromArgb(20, 28, 38) : editorText;
+            Color searchInputBorder = darkMode ? Color.FromArgb(188, 199, 212) : Color.FromArgb(196, 207, 220);
+            Color searchAccent = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
             BackColor = workspaceBg;
             if (rootLayout != null) rootLayout.BackColor = workspaceBg;
             if (workspacePanel != null) workspacePanel.BackColor = workspaceBg;
@@ -5174,10 +5763,34 @@ namespace MDreader
             outlinePanel.BackColor = outlineBg;
             outlineTitle.BackColor = outlineBg;
             outlineTitle.ForeColor = darkMode ? Color.FromArgb(156, 168, 184) : Color.FromArgb(74, 86, 101);
+            if (navigationToggleButton != null)
+            {
+                navigationToggleButton.DarkMode = darkMode;
+                navigationToggleButton.NavigationVisible = true;
+            }
+            if (collapsedNavigationToggleButton != null)
+            {
+                collapsedNavigationToggleButton.DarkMode = darkMode;
+                collapsedNavigationToggleButton.NavigationVisible = false;
+            }
             outline.BackColor = outlineBg;
             outline.ForeColor = outlineText;
 
             if (MainMenuStrip != null) ApplyToolStripTheme(MainMenuStrip, chrome, outlineText, darkMode ? Color.FromArgb(14, 20, 28) : Color.White, border);
+            Color historyIcon = darkMode ? Color.FromArgb(184, 196, 211) : Color.FromArgb(72, 84, 99);
+            if (undoToolbarButton != null)
+            {
+                Image previous = undoToolbarButton.Image;
+                undoToolbarButton.Image = CreateHistoryArrowImage(false, historyIcon);
+                if (previous != null) previous.Dispose();
+            }
+            if (redoToolbarButton != null)
+            {
+                Image previous = redoToolbarButton.Image;
+                redoToolbarButton.Image = CreateHistoryArrowImage(true, historyIcon);
+                if (previous != null) previous.Dispose();
+            }
+            UpdateHistoryButtons();
             if (statusStrip != null)
             {
                 statusStrip.BackColor = chrome;
@@ -5193,7 +5806,7 @@ namespace MDreader
                 {
                     themedNavigation.HeaderBackColor = outlineBg;
                     themedNavigation.BorderColor = darkMode ? outlineBg : border;
-                    themedNavigation.SelectedBackColor = darkMode ? Color.FromArgb(18, 27, 38) : Color.White;
+                    themedNavigation.SelectedBackColor = darkMode ? Color.FromArgb(24, 45, 48) : Color.FromArgb(226, 242, 239);
                     themedNavigation.UnselectedBackColor = outlineBg;
                     themedNavigation.SelectedForeColor = darkMode ? Color.FromArgb(235, 241, 248) : Color.FromArgb(24, 32, 41);
                     themedNavigation.UnselectedForeColor = darkMode ? Color.FromArgb(142, 154, 170) : Color.FromArgb(74, 86, 101);
@@ -5203,6 +5816,15 @@ namespace MDreader
             ApplyTabPageTheme(filesPage, outlineBg, outlineText);
             ApplyTabPageTheme(outlinePage, outlineBg, outlineText);
             ApplyTabPageTheme(searchPage, outlineBg, outlineText);
+            if (searchPageLayout != null) searchPageLayout.BackColor = outlineBg;
+            if (searchCard != null)
+            {
+                searchCard.BackColor = outlineBg;
+                searchCard.SurfaceColor = searchCardBg;
+                searchCard.BorderColor = searchCardBorder;
+            }
+            if (searchControlsLayout != null) searchControlsLayout.BackColor = searchCardBg;
+            if (searchOptionsPanel != null) searchOptionsPanel.BackColor = searchCardBg;
             if (documentTabs != null)
             {
                 documentTabs.BackColor = chrome;
@@ -5225,6 +5847,31 @@ namespace MDreader
                 fileTree.BackColor = outlineBg;
                 fileTree.ForeColor = outlineText;
                 fileTree.LineColor = border;
+                FluentWorkspaceTree fluentTree = fileTree as FluentWorkspaceTree;
+                if (fluentTree != null) fluentTree.DarkMode = darkMode;
+            }
+            if (workspaceHeader != null) workspaceHeader.BackColor = darkMode ? Color.FromArgb(16, 23, 32) : Color.FromArgb(247, 249, 252);
+            if (workspaceCaptionLabel != null)
+            {
+                workspaceCaptionLabel.BackColor = workspaceHeader.BackColor;
+                workspaceCaptionLabel.ForeColor = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
+            }
+            if (workspaceNameLabel != null)
+            {
+                workspaceNameLabel.BackColor = workspaceHeader.BackColor;
+                workspaceNameLabel.ForeColor = darkMode ? Color.FromArgb(235, 241, 248) : Color.FromArgb(28, 39, 52);
+            }
+            if (workspacePathLabel != null)
+            {
+                workspacePathLabel.BackColor = workspaceHeader.BackColor;
+                workspacePathLabel.ForeColor = darkMode ? Color.FromArgb(144, 158, 176) : Color.FromArgb(91, 106, 124);
+            }
+            if (workspaceBrowseButton != null)
+            {
+                workspaceBrowseButton.BackColor = darkMode ? Color.FromArgb(25, 36, 48) : Color.FromArgb(230, 235, 241);
+                workspaceBrowseButton.ForeColor = darkMode ? Color.FromArgb(205, 216, 229) : Color.FromArgb(55, 69, 86);
+                workspaceBrowseButton.FlatAppearance.MouseOverBackColor = darkMode ? Color.FromArgb(34, 49, 64) : Color.FromArgb(217, 225, 234);
+                workspaceBrowseButton.FlatAppearance.MouseDownBackColor = darkMode ? Color.FromArgb(43, 61, 78) : Color.FromArgb(205, 216, 227);
             }
             if (searchResults != null)
             {
@@ -5233,23 +5880,37 @@ namespace MDreader
             }
             if (searchBox != null)
             {
-                searchBox.BackColor = editorBg;
-                searchBox.ForeColor = editorText;
-                searchBox.BorderStyle = darkMode ? BorderStyle.None : BorderStyle.FixedSingle;
+                searchBox.BackColor = searchInputBg;
+                searchBox.ForeColor = searchInputText;
+                searchBox.BorderStyle = BorderStyle.None;
+                if (searchBoxHost != null)
+                {
+                    searchBoxHost.SurfaceColor = searchInputBg;
+                    searchBoxHost.TextColor = searchInputText;
+                    searchBoxHost.BorderColor = searchInputBorder;
+                    searchBoxHost.FocusBorderColor = searchAccent;
+                }
             }
             if (replaceBox != null)
             {
-                replaceBox.BackColor = editorBg;
-                replaceBox.ForeColor = editorText;
-                replaceBox.BorderStyle = darkMode ? BorderStyle.None : BorderStyle.FixedSingle;
+                replaceBox.BackColor = searchInputBg;
+                replaceBox.ForeColor = searchInputText;
+                replaceBox.BorderStyle = BorderStyle.None;
+                if (replaceBoxHost != null)
+                {
+                    replaceBoxHost.SurfaceColor = searchInputBg;
+                    replaceBoxHost.TextColor = searchInputText;
+                    replaceBoxHost.BorderColor = searchInputBorder;
+                    replaceBoxHost.FocusBorderColor = searchAccent;
+                }
             }
-            ApplyButtonTheme(searchButton, chrome, outlineText, border);
-            ApplyButtonTheme(searchAllButton, chrome, outlineText, border);
-            ApplyButtonTheme(replaceButton, chrome, outlineText, border);
-            ApplyButtonTheme(replaceAllButton, chrome, outlineText, border);
-            ApplyCheckBoxTheme(searchCaseCheck, outlineBg, outlineText);
-            ApplyCheckBoxTheme(searchWholeWordCheck, outlineBg, outlineText);
-            ApplyCheckBoxTheme(searchRegexCheck, outlineBg, outlineText);
+            ApplyButtonTheme(searchButton, searchCardBg, outlineText, searchCardBorder);
+            ApplyButtonTheme(searchAllButton, searchCardBg, outlineText, searchCardBorder);
+            ApplyButtonTheme(replaceButton, searchCardBg, outlineText, searchCardBorder);
+            ApplyButtonTheme(replaceAllButton, searchCardBg, outlineText, searchCardBorder);
+            ApplyCheckBoxTheme(searchCaseCheck, searchCardBg, outlineText);
+            ApplyCheckBoxTheme(searchWholeWordCheck, searchCardBg, outlineText);
+            ApplyCheckBoxTheme(searchRegexCheck, searchCardBg, outlineText);
 
             outline.Invalidate();
             if (fileTree != null) fileTree.Invalidate();
@@ -5285,6 +5946,30 @@ namespace MDreader
         private void ApplyButtonTheme(Button button, Color back, Color fore, Color border)
         {
             if (button == null) return;
+            FluentButton fluent = button as FluentButton;
+            if (fluent != null)
+            {
+                Color accent = darkMode ? Color.FromArgb(55, 128, 119) : Color.FromArgb(15, 118, 110);
+                if (fluent.IsPrimary)
+                {
+                    fluent.SurfaceColor = accent;
+                    fluent.HoverColor = darkMode ? Color.FromArgb(65, 148, 138) : Color.FromArgb(13, 104, 97);
+                    fluent.PressedColor = darkMode ? Color.FromArgb(45, 108, 101) : Color.FromArgb(11, 88, 82);
+                    fluent.BorderColor = accent;
+                    fluent.TextColor = Color.White;
+                }
+                else
+                {
+                    fluent.SurfaceColor = darkMode ? Color.FromArgb(22, 33, 46) : Color.FromArgb(247, 249, 252);
+                    fluent.HoverColor = darkMode ? Color.FromArgb(29, 43, 58) : Color.FromArgb(238, 243, 247);
+                    fluent.PressedColor = darkMode ? Color.FromArgb(17, 27, 38) : Color.FromArgb(226, 233, 240);
+                    fluent.BorderColor = darkMode ? Color.FromArgb(45, 61, 79) : Color.FromArgb(199, 210, 222);
+                    fluent.TextColor = fore;
+                }
+                fluent.FocusColor = darkMode ? Color.FromArgb(110, 231, 216) : Color.FromArgb(15, 118, 110);
+                fluent.BackColor = back;
+                return;
+            }
             button.UseVisualStyleBackColor = false;
             button.FlatStyle = FlatStyle.Flat;
             button.BackColor = back;
@@ -5295,6 +5980,19 @@ namespace MDreader
         private void ApplyCheckBoxTheme(CheckBox checkBox, Color back, Color fore)
         {
             if (checkBox == null) return;
+            FluentFilterCheckBox fluent = checkBox as FluentFilterCheckBox;
+            if (fluent != null)
+            {
+                fluent.UseVisualStyleBackColor = false;
+                fluent.BackColor = back;
+                fluent.SurfaceColor = darkMode ? Color.FromArgb(20, 30, 42) : Color.FromArgb(248, 250, 252);
+                fluent.HoverColor = darkMode ? Color.FromArgb(27, 41, 55) : Color.FromArgb(239, 244, 248);
+                fluent.CheckedColor = darkMode ? Color.FromArgb(29, 66, 63) : Color.FromArgb(220, 239, 236);
+                fluent.BorderColor = darkMode ? Color.FromArgb(45, 61, 79) : Color.FromArgb(199, 210, 222);
+                fluent.AccentColor = darkMode ? Color.FromArgb(92, 214, 199) : Color.FromArgb(15, 118, 110);
+                fluent.TextColor = fore;
+                return;
+            }
             checkBox.UseVisualStyleBackColor = false;
             checkBox.BackColor = back;
             checkBox.ForeColor = fore;
@@ -5347,7 +6045,7 @@ namespace MDreader
             Text = (dirty ? "*" : "") + Path.GetFileName(name) + " - MDreader";
             int chars = editor.TextLength;
             int lines = editor.Lines.Length == 0 ? 1 : editor.Lines.Length;
-            string modes = (focusMode ? "  |  专注" : "") + (typewriterMode ? "  |  打字机" : "") + (autoPairing ? "  |  自动补全" : "") + "  |  渲染编辑";
+            string modes = (focusMode ? "  |  专注" : "") + (typewriterMode ? "  |  打字机" : "") + (autoPairing ? "  |  代码补全" : "") + "  |  渲染编辑";
             status.Text = name + (dirty ? "  |  未保存" : "  |  已保存") + "  |  " + chars + " 字符  |  " + lines + " 行  |  " + contentZoom + "%  |  " + previewEngine + modes;
         }
 
@@ -5512,6 +6210,7 @@ namespace MDreader
         public bool ShowCloseButton { get; set; }
         public bool CenterTabText { get; set; }
         public bool AccentOnTop { get; set; }
+        public bool PillTabs { get; set; }
 
         public ThemedTabControl()
         {
@@ -5522,6 +6221,7 @@ namespace MDreader
             SelectedForeColor = Color.FromArgb(24, 32, 41);
             UnselectedForeColor = Color.FromArgb(74, 86, 101);
             AccentColor = Color.FromArgb(15, 118, 110);
+            PillTabs = false;
             TabStop = false;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
             SetStyle(ControlStyles.Selectable, false);
@@ -5593,9 +6293,29 @@ namespace MDreader
             if (tabRect.Height < 20) tabRect = new Rectangle(bounds.Left + 1, bounds.Top + 1, Math.Max(1, bounds.Width - 2), Math.Max(1, bounds.Height - 2));
             Color back = selected ? SelectedBackColor : UnselectedBackColor;
             Color fore = selected ? SelectedForeColor : UnselectedForeColor;
-            using (var backBrush = new SolidBrush(back)) g.FillRectangle(backBrush, tabRect);
+            if (PillTabs)
+            {
+                tabRect = Rectangle.Inflate(bounds, -4, -4);
+                back = selected ? SelectedBackColor : HeaderBackColor;
+                using (GraphicsPath path = FluentGeometry.RoundedRectangle(tabRect, 8))
+                using (var backBrush = new SolidBrush(back))
+                {
+                    g.FillPath(backBrush, path);
+                    if (selected)
+                    {
+                        using (var pillPen = new Pen(FluentGeometry.Blend(AccentColor, back, 0.48f)))
+                        {
+                            g.DrawPath(pillPen, path);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                using (var backBrush = new SolidBrush(back)) g.FillRectangle(backBrush, tabRect);
+            }
 
-            if (selected)
+            if (selected && !PillTabs)
             {
                 if (AccentOnTop)
                 {
